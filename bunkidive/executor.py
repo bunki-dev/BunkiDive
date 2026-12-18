@@ -74,6 +74,15 @@ class PyAutoGuiExecutor:
         if cmd.verb == "scroll":
             gui.scroll(-cmd.args[0])  # grammar: positive = down
             return f"scrolled {cmd.args[0]}"
+        if cmd.verb == "open":
+            target = str(cmd.args[0])
+            if target.lower().startswith(("http://", "https://")):
+                import webbrowser
+                webbrowser.open(target)
+                return f"opened {target}"
+            import os
+            os.startfile(target)  # Windows app opener; instant-only verb
+            return f"opened {target}"
         if cmd.verb == "wait":
             import time
             time.sleep(cmd.args[0])

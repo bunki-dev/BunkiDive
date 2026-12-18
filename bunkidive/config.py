@@ -19,21 +19,35 @@ else:  # pragma: no cover
 
 @dataclass
 class Config:
-    # Planner (local Ollama — zero token cost, screen never leaves the PC)
+    # Planner provider. "local" (Ollama) is the default: zero token
+    # cost, screen never leaves the PC. API providers (openai,
+    # anthropic, gemini, openrouter, custom) trade privacy + tokens
+    # for lower latency; the safety gate stays local either way.
+    provider: str = "local"
     ollama_url: str = "http://127.0.0.1:11434"
-    model: str = "qwen3-vl:8b"
+    model: str = "qwen3-vl:8b"      # local model; provider_model for API
+    provider_model: str = ""         # API model ("" = provider default)
+    api_base_url: str = ""           # custom OpenAI-compatible endpoint
     planner_timeout_s: float = 120.0
     temperature: float = 0.1
+    stream: bool = True              # dispatch each command as its line lands
+    keep_alive: str = "30m"          # keep the local model warm in VRAM
+    max_output_tokens: int = 220     # commands are short; cap generation
+    history_n: int = 5               # last-N steps sent to the planner
 
     # Capture
-    frame_long_edge: int = 1280      # downscale screenshots to this
+    frame_long_edge: int = 1280      # local downscale target
+    frame_long_edge_api: int = 1024  # API frames: smaller = faster upload
+    jpeg_quality: int = 72
     change_threshold: float = 0.02   # fraction of sampled pixels that must
                                      # change before a new frame is sent
+    crop_changed: bool = False       # also send a crop of the changed region
+    unchanged_resend_every: int = 3  # resend frame after N unchanged steps
     monitor: int = 1                 # mss monitor index (1 = primary)
 
     # Agent loop
     max_steps: int = 40
-    step_pause_s: float = 0.6        # let the UI settle between actions
+    step_pause_s: float = 0.35       # let the UI settle between actions
     dry_run: bool = True             # DEFAULT ON. Flip only when trusted.
     guide_mode: bool = False         # point/draw + narrate, never click/type
 
@@ -78,4 +92,25 @@ def load_config(path: str | os.PathLike | None = None) -> Config:
                 else:
                     cfg.extra[key] = value
             break
+    # Environment overrides (handy for CLI/provider switching).
+    if os.environ.get("BUNKIDIVE_PROVIDER"):
+        cfg.provider = os.environ["BUNKIDIVE_PROVIDER"]
+    if os.environ.get("BUNKIDIVE_MODEL"):
+        cfg.provider_model = os.environ["BUNKIDIVE_MODEL"]
     return cfg
+
+
+def effective_model(cfg: Config) -> str:
+    """Model name for the active provider (provider default if unset)."""
+    from .providers import get_provider
+    provider = get_provider(cfg.provider)
+    if provider.kind == "ollama":
+        return cfg.model or provider.default_model
+    return cfg.provider_model or provider.default_model
+
+
+def effective_frame_edge(cfg: Config) -> int:
+    from .providers import get_provider
+    if get_provider(cfg.provider).kind == "ollama":
+        return cfg.frame_long_edge
+    return cfg.frame_long_edge_api

@@ -4,7 +4,10 @@
   bunkidive ui --web --demo         interface with simulated planner/frames
   bunkidive ui                      Tkinter overlay (fallback)
   bunkidive run "task" [--live]     headless run; dry-run unless --live
-  bunkidive doctor                  check Ollama, model, optional deps
+      [--provider local|openai|anthropic|gemini|openrouter|custom]
+      [--model NAME]                API provider = faster, costs tokens,
+                                    screen images leave the PC (gate stays local)
+  bunkidive doctor                  check provider, model, optional deps
   bunkidive evals                   offline eval scorecard
   bunkidive presets                 list preset tasks
 """
@@ -13,15 +16,26 @@ from __future__ import annotations
 import argparse
 import sys
 
-from .config import load_config
-from .planner import OllamaPlanner
+from .config import effective_frame_edge, effective_model, load_config
+from .planner import make_planner
 from .presets import load_presets
+from .providers import (get_provider, mask_key, privacy_warning,
+                        resolve_api_key)
 
 
 def _doctor(cfg) -> int:
-    planner = OllamaPlanner(cfg.ollama_url, cfg.model)
+    planner = make_planner(cfg)
     ok, detail = planner.health()
     print(("OK  " if ok else "FAIL") + f" planner: {detail}")
+    provider = get_provider(cfg.provider)
+    if provider.kind != "ollama":
+        print(f"     provider: {provider.label} | model: "
+              f"{effective_model(cfg)} | key: "
+              f"{mask_key(resolve_api_key(provider.id)) or 'not set'}")
+        print(f"     {privacy_warning(provider.id)}")
+    else:
+        print("     provider: Local (Ollama) — zero token cost, "
+              "screen never leaves this PC")
     for mod, extra in (("mss", "capture"), ("PIL", "capture"),
                        ("pyautogui", "control"), ("pynput", "control"),
                        ("faster_whisper", "voice")):
@@ -30,8 +44,9 @@ def _doctor(cfg) -> int:
             print(f"OK   {mod} installed")
         except ImportError:
             print(f"---- {mod} missing (pip install 'bunkidive[{extra}]')")
-    print(f"dry_run default: {cfg.dry_run} | model: {cfg.model} | "
-          f"frame long edge: {cfg.frame_long_edge}px")
+    print(f"dry_run default: {cfg.dry_run} | model: {effective_model(cfg)} | "
+          f"frame long edge: {effective_frame_edge(cfg)}px JPEG q{cfg.jpeg_quality} | "
+          f"streaming: {cfg.stream}")
     return 0 if ok else 1
 
 
@@ -42,13 +57,17 @@ def _run(cfg, task: str, live: bool, guide: bool = False) -> int:
 
     cfg.dry_run = not live
     cfg.guide_mode = guide
-    planner = OllamaPlanner(cfg.ollama_url, cfg.model,
-                            cfg.planner_timeout_s, cfg.temperature)
+    planner = make_planner(cfg)
     ok, detail = planner.health()
     if not ok:
         print(detail, file=sys.stderr)
         return 1
-    capture = ScreenCapture(cfg.monitor, cfg.frame_long_edge)
+    warning = privacy_warning(cfg.provider)
+    if warning:
+        print(warning)
+    planner.warm_up()
+    capture = ScreenCapture(cfg.monitor, effective_frame_edge(cfg),
+                            jpeg_quality=cfg.jpeg_quality)
     # Guide mode only points and narrates — never clicks or types.
     executor = (DryRunExecutor() if (cfg.dry_run or cfg.guide_mode)
                 else PyAutoGuiExecutor())
@@ -86,17 +105,33 @@ def main(argv: list[str] | None = None) -> int:
                       help="web interface port (default: config web_port)")
     ui_p.add_argument("--no-open", action="store_true",
                       help="don't open a browser tab")
+    for p_ in (ui_p,):
+        p_.add_argument("--provider", default=None,
+                        help="local (default) | openai | anthropic | "
+                             "gemini | openrouter | custom")
+        p_.add_argument("--model", default=None, help="planner model name")
     run_p = sub.add_parser("run")
     run_p.add_argument("task")
     run_p.add_argument("--live", action="store_true",
                        help="actually click/type (default: dry-run)")
     run_p.add_argument("--guide", action="store_true",
                        help="guide mode: point and narrate, never click")
+    run_p.add_argument("--provider", default=None,
+                       help="local (default) | openai | anthropic | "
+                            "gemini | openrouter | custom")
+    run_p.add_argument("--model", default=None, help="planner model name")
     sub.add_parser("doctor")
     sub.add_parser("evals")
     sub.add_parser("presets")
     args = parser.parse_args(argv)
     cfg = load_config(args.config)
+    if getattr(args, "provider", None):
+        cfg.provider = args.provider
+    if getattr(args, "model", None):
+        if get_provider(cfg.provider).kind == "ollama":
+            cfg.model = args.model
+        else:
+            cfg.provider_model = args.model
 
     if args.cmd in (None, "ui"):
         if getattr(args, "web", False) or getattr(args, "demo", False):

@@ -73,6 +73,28 @@ PAGE = r"""<!DOCTYPE html>
   .bd .chip .dot { width:8px; height:8px; border-radius:50%; background:#64748b; }
   .bd .chip .dot.ok { background:var(--green); box-shadow:0 0 9px var(--green); }
   .bd .chip .dot.bad { background:var(--red); box-shadow:0 0 9px var(--red); }
+  .bd .chip.latency { color:#a5f3fc; border-color:rgba(34,211,238,.45);
+                   background:rgba(34,211,238,.08); font-weight:700;
+                   font-variant-numeric:tabular-nums; }
+  .bd .chip.api { color:#fde68a; border-color:rgba(251,191,36,.55);
+                   background:rgba(251,191,36,.10); font-weight:700; }
+  .bd .b-instant { background:rgba(34,211,238,.20); color:#67e8f9;
+                border:1px solid rgba(34,211,238,.65); }
+  .bd .timing { display:inline-flex; flex-wrap:wrap; gap:5px; }
+  .bd .timing i { font-style:normal; font-size:.68rem; font-weight:700;
+                padding:3px 8px; border-radius:999px; color:#a5f3fc;
+                background:rgba(34,211,238,.10);
+                border:1px solid rgba(34,211,238,.35);
+                font-variant-numeric:tabular-nums;
+                animation:bdsin .3s ease; }
+  .bd .warn { display:none; margin:10px 0 2px; padding:12px 14px;
+              border-radius:12px; font-size:.95rem; line-height:1.5;
+              color:#fde68a; background:rgba(251,191,36,.10);
+              border:1px solid rgba(251,191,36,.55); }
+  .bd .warn.show { display:block; }
+  .bd input[type=password] { width:100%; border-radius:10px; padding:11px 12px;
+              border:1px solid var(--line); background:rgba(8,12,24,.65);
+              color:var(--text); font:inherit; outline:none; min-height:46px; }
   .bd .chip.demo { color:#fde68a; border-color:rgba(251,191,36,.45);
                    background:rgba(251,191,36,.10); font-weight:800; letter-spacing:.06em; }
   .bd .stop { cursor:pointer; border:0; color:#fff; font:inherit; font-weight:900;
@@ -332,14 +354,15 @@ PAGE = r"""<!DOCTYPE html>
       </div>
       <div>
         <h1>BunkiDive</h1>
-        <p class="tag">Talk, and it clicks — local model, zero token cost.</p>
+        <p class="tag">Talk, and it clicks — local model by default, API optional for speed.</p>
       </div>
     </div>
     <div class="pill idle" id="pill"><span class="dot"></span><span id="pill-text">Idle</span></div>
     <div class="head-right">
       <span class="chip demo" id="chip-demo" hidden>DEMO — simulated</span>
-      <span class="chip"><span class="dot" id="dot-ollama"></span><span id="chip-ollama">Ollama…</span></span>
+      <span class="chip" id="chip-provider-wrap"><span class="dot" id="dot-ollama"></span><span id="chip-ollama">Local (Ollama)</span></span>
       <span class="chip">Model <b id="chip-model">qwen3-vl:8b</b></span>
+      <span class="chip latency" id="chip-latency" title="Last step: capture + first token + command ready + execute">⚡ — ms</span>
       <span class="chip"><span class="dot" id="dot-mode"></span><b id="chip-mode">Dry-run</b></span>
       <button class="stop" id="stop">■ STOP</button>
       <span class="esc-hint">or Esc ×2</span>
@@ -411,8 +434,24 @@ PAGE = r"""<!DOCTYPE html>
         <div class="drawer">
           <h3>Command feed — every step through the safety gate</h3>
           <div class="feed" id="feed"></div>
-          <h3>Settings</h3>
-          <label class="f" for="model">Planner model (Ollama)</label>
+          <h3>Settings — planner &amp; latency</h3>
+          <label class="f" for="provider">Planner provider</label>
+          <select id="provider">
+            <option value="local" selected>Local (Ollama) — free, private</option>
+            <option value="openai">OpenAI — API, faster</option>
+            <option value="anthropic">Anthropic (Claude) — API, faster</option>
+            <option value="gemini">Google Gemini — API, faster</option>
+            <option value="openrouter">OpenRouter — API, faster</option>
+            <option value="custom">Custom (OpenAI-compatible)</option>
+          </select>
+          <div class="warn" id="api-warn" role="alert"></div>
+          <div id="api-fields" hidden>
+            <label class="f" for="api-key">API key (stored only on this PC, never shown again)</label>
+            <input type="password" id="api-key" placeholder="Paste key — saved locally, masked after" autocomplete="off" spellcheck="false">
+            <label class="f" for="api-base">Base URL (custom provider only)</label>
+            <input type="text" id="api-base" placeholder="https://your-endpoint/v1" spellcheck="false">
+          </div>
+          <label class="f" for="model">Planner model</label>
           <input type="text" id="model" value="qwen3-vl:8b" spellcheck="false">
           <label class="f" for="speed">Pace between actions</label>
           <select id="speed">
@@ -428,8 +467,10 @@ PAGE = r"""<!DOCTYPE html>
   </main>
 
   <footer>Kill switch: STOP button, Esc twice, or Ctrl+Alt+Q. Credentials and payment
-    details are always blocked — no override. Everything runs on this PC:
-    the interface, the model, your voice and your screen never leave it.</footer>
+    details are always blocked — no override. Local mode: everything runs on
+    this PC and your screen never leaves it. API mode sends screen images to
+    the provider you chose — faster, but not private and costs tokens; the
+    safety gate and audit log stay local either way.</footer>
 </div>
 <script>
 "use strict";
@@ -448,8 +489,49 @@ async function post(path, body) {
   return r.json().catch(() => ({}));
 }
 function settingsBody() {
-  return {dry_run:$("dry").checked, guide:$("guide").checked,
-          model:$("model").value.trim(), speed:$("speed").value};
+  const body = {dry_run:$("dry").checked, guide:$("guide").checked,
+          model:$("model").value.trim(), speed:$("speed").value,
+          provider:$("provider").value,
+          api_base_url:$("api-base").value.trim()};
+  const key = $("api-key").value.trim();
+  if (key) body.api_key = key;
+  return body;
+}
+const PROVIDER_DEFAULTS = {local:"qwen3-vl:8b", openai:"gpt-5-mini",
+  anthropic:"claude-sonnet-4-5", gemini:"gemini-2.5-flash",
+  openrouter:"openai/gpt-5-mini", custom:""};
+const PROVIDER_LABELS = {local:"Local (Ollama)", openai:"OpenAI",
+  anthropic:"Anthropic (Claude)", gemini:"Google Gemini",
+  openrouter:"OpenRouter", custom:"Custom"};
+function syncProviderUI(state) {
+  const pid = (state && state.provider) || $("provider").value || "local";
+  const api = pid !== "local";
+  if (document.activeElement !== $("provider")) $("provider").value = pid;
+  $("api-fields").hidden = !api;
+  const warn = $("api-warn");
+  const text = (state && state.privacy_warning) || (api
+    ? "Screen images go to " + (PROVIDER_LABELS[pid] || pid) +
+      " — faster, but not private and costs tokens. The safety gate " +
+      "and audit log stay local either way." : "");
+  warn.textContent = text;
+  warn.classList.toggle("show", !!text);
+  if (state && state.key_saved && document.activeElement !== $("api-key"))
+    $("api-key").placeholder = "Key saved on this PC (" +
+      (state.key_masked || "••••") + ") — paste to replace";
+  $("chip-provider-wrap").classList.toggle("api", api);
+}
+function timingChips(m) {
+  const t = m.timing || {};
+  if (t.total_ms === undefined || t.total_ms === null) return "";
+  const parts = [];
+  if (m.instant) parts.push("⚡ instant · no model");
+  if (t.capture_ms !== undefined) parts.push("capture " + t.capture_ms + "ms");
+  if (t.first_token_ms) parts.push("first token " + t.first_token_ms + "ms");
+  if (t.command_ready_ms) parts.push("command " + t.command_ready_ms + "ms");
+  if (t.execute_ms !== undefined) parts.push("execute " + t.execute_ms + "ms");
+  parts.push("total " + t.total_ms + "ms");
+  return '<span class="timing">' +
+    parts.map(x => "<i>" + esc(x) + "</i>").join("") + "</span>";
 }
 function badge(verdict) {
   const label = {safe:"SAFE", confirm:"CONFIRM", blocked:"BLOCKED",
@@ -472,7 +554,9 @@ function bubbleHTML(m) {
   const blocked = m.verdict === "blocked" ? " blocked" : "";
   const sub = (m.verdict || m.command)
     ? `<div class="sub">${m.verdict ? badge(m.verdict) : ""}
-         ${m.command ? `<span class="raw">${esc(m.command)}</span>` : ""}</div>`
+         ${m.instant ? '<span class="badge b-instant">⚡ INSTANT</span>' : ""}
+         ${m.command ? `<span class="raw">${esc(m.command)}</span>` : ""}
+         ${timingChips(m)}</div>`
     : "";
   return `<div class="msg agent${blocked}"><span class="who">BunkiDive</span>${esc(m.text)}${sub}</div>`;
 }
@@ -592,8 +676,16 @@ function render(state) {
   $("chip-demo").hidden = !state.demo;
   $("dot-ollama").className = "dot " + (state.ollama_ok ? "ok" : "bad");
   $("chip-ollama").textContent = state.demo ? "Demo planner"
-    : (state.ollama_ok ? "Ollama connected" : "Ollama not reachable");
+    : ((state.provider_label || "Local (Ollama)") +
+       (state.ollama_ok ? " connected" : " not ready"));
   $("chip-model").textContent = state.model;
+  const lat = state.latency || {};
+  $("chip-latency").textContent = lat.total_ms !== undefined
+    ? "⚡ " + lat.total_ms + "ms last step" +
+      (lat.instant ? " · instant" : "") +
+      (lat.provider ? " · " + lat.provider : "")
+    : "⚡ — ms";
+  syncProviderUI(state);
   $("chip-mode").textContent = state.guide ? "Guide mode"
     : (state.dry_run ? "Dry-run" : "LIVE — clicking for real");
   $("dot-mode").className = "dot " + (state.dry_run || state.guide ? "ok" : "bad");
@@ -673,11 +765,21 @@ $("stop").onclick = async () => {
   if (window.speechSynthesis) speechSynthesis.cancel();
   await post("/api/stop", {}); poll();
 };
-for (const id of ["model", "speed", "dry", "guide"]) {
+for (const id of ["model", "speed", "dry", "guide", "api-key", "api-base"]) {
   $(id).addEventListener("change", async () => {
-    await post("/api/settings", settingsBody()); poll();
+    await post("/api/settings", settingsBody());
+    $("api-key").value = "";   // never keep a typed key sitting in the page
+    poll();
   });
 }
+$("provider").addEventListener("change", async () => {
+  const pid = $("provider").value;
+  if (PROVIDER_DEFAULTS[pid]) $("model").value = PROVIDER_DEFAULTS[pid];
+  syncProviderUI({provider:pid});
+  await post("/api/settings", settingsBody());
+  $("api-key").value = "";
+  poll();
+});
 let escCount = 0, escTimer = null;
 document.addEventListener("keydown", e => {
   if (e.key !== "Escape") return;
@@ -781,16 +883,16 @@ talkBtn.addEventListener("pointercancel", () => stopListening(false));
 
 /* ---------- standalone preview simulation ---------- */
 const PV = {step:-1, convo:[], feed:[], pending:null, running:false,
-            audit:[], status:"Preview — hold the talk button, or press Send.",
+            audit:[], status:"Preview — hold the talk button, type \u201cscroll down\u201d for an instant command, or press Send. Try the provider switcher in Details.",
             talkTimer:null, talkText:""};
 const PV_TASK = "Open SEEK, show me my saved AI engineer jobs. Do not apply to anything.";
 const PV_SCRIPT = [
   {cmd:"click 512 96", intent:"click the browser address bar", verdict:"safe",
    reason:"ordinary click", outcome:"[dry-run] click 512 96",
-   say:"Clicking the browser address bar…", target:{x:512,y:96}},
+   say:"Clicking the browser address bar…", target:{x:512,y:96}, timing:{capture_ms:38, first_token_ms:412, command_ready_ms:689, execute_ms:24, total_ms:751}},
   {cmd:'type "au.seek.com"', intent:"type the SEEK site name", verdict:"safe",
    reason:"ordinary text entry", outcome:"[dry-run] type 11 chars",
-   say:'Typing "au.seek.com"…', target:{x:512,y:96}},
+   say:'Typing "au.seek.com"…', target:{x:512,y:96}, timing:{capture_ms:35, first_token_ms:388, command_ready_ms:640, execute_ms:31, total_ms:706}},
   {cmd:"press enter", intent:"go to the site", verdict:"confirm",
    reason:"Enter immediately after typing submits the form",
    question:"Can I press Enter and submit that?",
@@ -798,7 +900,7 @@ const PV_SCRIPT = [
    target:{x:512,y:96}},
   {cmd:"click 388 420", intent:"open saved jobs / shortlist", verdict:"safe",
    reason:"ordinary click", outcome:"[dry-run] click 388 420",
-   say:"Opening your saved jobs…", target:{x:300,y:300}},
+   say:"Opening your saved jobs…", target:{x:300,y:300}, timing:{capture_ms:41, first_token_ms:455, command_ready_ms:720, execute_ms:22, total_ms:783}},
   {cmd:"type <redacted, 14 chars>", intent:"type the account password to sign in",
    verdict:"blocked",
    reason:"typing into a credential field — bunkidive never types credentials",
@@ -817,7 +919,18 @@ const PV_SCRIPT = [
    target:{x:500,y:460}},
 ];
 function previewState() {
-  return {demo:true, ollama_ok:true, model:"qwen3-vl:8b",
+  const pid = $("provider").value || "local";
+  const lastTimed = [...PV.convo].reverse().find(m => m.timing);
+  return {demo:true, ollama_ok:true, model:$("model").value || "qwen3-vl:8b",
+          provider:pid, provider_label:PROVIDER_LABELS[pid] || pid,
+          api_mode:pid !== "local", key_saved:PV.keySaved || false,
+          key_masked:PV.keySaved ? "••••1234" : "",
+          privacy_warning: pid !== "local"
+            ? "Screen images go to " + (PROVIDER_LABELS[pid] || pid) +
+              " — faster, but not private and costs tokens. The safety " +
+              "gate and audit log stay local either way." : "",
+          latency: lastTimed ? {...lastTimed.timing, instant:!!lastTimed.instant,
+                                provider:PROVIDER_LABELS[pid] || pid} : {},
           dry_run:$("dry").checked, guide:$("guide").checked,
           speed:"normal", running:PV.running, status:PV.status,
           agent_state:PV.pending ? "waiting" : (PV.running ? "thinking" : "idle"),
@@ -845,6 +958,7 @@ function pvNext() {
     ? "Pointing there — guide mode, so I'm not clicking." : s.say;
   const msg = pvSay("agent", say, {command:s.cmd, intent:s.intent,
     verdict:s.verdict, reason:s.reason, target:s.target, guide,
+    timing:s.timing || {},
     state:s.verdict === "confirm" ? "pending"
           : (s.verdict === "blocked" ? "blocked"
              : (s.verdict === "done" ? "done" : "executed")),
@@ -867,14 +981,33 @@ function pvNext() {
 }
 function pvStart(task, source) {
   PV.step = -1; PV.feed = []; PV.audit = []; PV.pending = null;
-  PV.running = true; PV.status = "Thinking…";
   pvSay("user", task, {source:source || "typed"});
   showFakeScreen();
+  // Instant command example: no model call, badge + ~12ms timing.
+  if (/^\s*(please\s+)?scroll\s+(down|up)/i.test(task)) {
+    const down = /down/i.test(task);
+    PV.running = false;
+    pvSay("agent", "Scrolling " + (down ? "down" : "up") + " to see more…",
+      {command:"scroll " + (down ? 500 : -500), intent:"scroll (instant)",
+       verdict:"safe", reason:"scroll is read-only", instant:true,
+       state:"executed", outcome:"[dry-run] scroll " + (down ? 500 : -500),
+       target:{x:500,y:520},
+       timing:{capture_ms:9, first_token_ms:0, command_ready_ms:0,
+               execute_ms:3, total_ms:12}});
+    PV.status = "done: instant command — no model call.";
+    convoSignature = ""; render(previewState());
+    return;
+  }
+  PV.running = true; PV.status = "Thinking…";
   convoSignature = ""; render(previewState());
   setTimeout(pvNext, 1100);
 }
 function previewPost(path, body) {
-  if (path === "/api/task") pvStart(body.task, body.source);
+  if (path === "/api/settings") {
+    if (body.api_key) PV.keySaved = true;   // simulated; nothing stored
+    convoSignature = ""; render(previewState());
+  }
+  else if (path === "/api/task") pvStart(body.task, body.source);
   else if (path === "/api/confirm") {
     const msg = [...PV.convo].reverse().find(m => m.state === "pending");
     if (msg) {

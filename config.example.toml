@@ -2,13 +2,30 @@
 # Windows, 32GB RAM, AMD GPU 12GB VRAM, Ollama + qwen3-vl:8b.
 
 [planner]
+# provider = "local" (default: Ollama, zero token cost, screen never
+# leaves this PC). API options for lower latency: "openai",
+# "anthropic", "gemini", "openrouter", "custom" (OpenAI-compatible).
+# API mode sends screen images to that provider — faster, but not
+# private and costs tokens. The safety gate stays local either way.
+# API keys: add in the interface settings (stored only on this PC in
+# ~/.bunkidive/keys.json) or set e.g. OPENAI_API_KEY / ANTHROPIC_API_KEY.
+provider = "local"
 ollama_url = "http://127.0.0.1:11434"
-model = "qwen3-vl:8b"
+model = "qwen3-vl:8b"          # local model
+provider_model = ""             # API model ("" = provider default)
+api_base_url = ""               # custom provider endpoint, e.g. https://…/v1
 temperature = 0.1
+stream = true                   # act on each command as its line lands
+keep_alive = "30m"              # keep the local model warm in VRAM
+max_output_tokens = 220
+history_n = 5                   # last-N steps sent to the planner
 
 [capture]
-frame_long_edge = 1280
+frame_long_edge = 1280          # local frames
+frame_long_edge_api = 1024      # API frames: smaller = faster upload
+jpeg_quality = 72
 change_threshold = 0.02
+crop_changed = false            # also send a crop of the changed region
 monitor = 1
 
 [agent]

@@ -44,6 +44,8 @@ def confirm_question(cmd: Command, intent: str, reason: str) -> str:
         what = "press Enter and submit that"
     elif cmd.verb == "type":
         what = f"type into {target}" if target else "type that in"
+    elif cmd.verb == "open":
+        what = f"open {target}" if target else "open that"
     elif cmd.verb == "press":
         what = f"press {cmd.args[0]}"
     else:
@@ -113,6 +115,11 @@ def narrate(cmd: Command | None, intent: str = "", verdict: str = "safe",
             return "Pressing Enter…" if not guide else \
                 "I'd press Enter here — guide mode, so I'm not pressing it."
         return f"Pressing {key}…"
+    if cmd.verb == "open":
+        what = target or str(cmd.args[0])
+        if guide:
+            return f"I would open {what} — guide mode, so I'm not opening it."
+        return f"Opening {what}…"
     if cmd.verb == "scroll":
         direction = "down" if cmd.args[0] > 0 else "up"
         return f"Scrolling {direction} to see more…"

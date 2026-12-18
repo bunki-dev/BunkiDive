@@ -1,6 +1,6 @@
 # BunkiDive
 
-**A Skydive-style voice+screen agent that runs entirely on your own Windows PC — zero token cost, screen never leaves the machine.**
+**A Skydive-style voice+screen agent for your own Windows PC — local model by default (zero token cost, screen never leaves the machine), optional API planner when you want lower latency.**
 
 OpenAI's Skydive (Dec 2026) lets you talk to your Mac and watch it click, type and navigate — locked to ChatGPT Pro and OpenAI's model. Freefall, the open-source answer, proved the architecture works with any model. bunkidive is my own take, built for my hardware and my rules: a local vision model on my GPU does the planning, a strict command grammar constrains what it can even ask for, and a deterministic safety gate decides what actually happens. Dry-run by default. Credentials and payment are always blocked. Every decision is audit-logged.
 
@@ -19,8 +19,8 @@ flowchart LR
     K[Kill switch<br/>STOP / Esc×2 / Ctrl+Alt+Q] -.-> A
 ```
 
-1. **Capture** — screenshot downscaled to a 1280px long edge, sent to the planner only when the screen actually changed (change gate), so the local model never re-reads an identical frame.
-2. **Planner** — `qwen3-vl:8b` via Ollama on localhost. It replies in a strict grammar, one command per line (`click x y`, `type "…"`, `press key`, `scroll dy`, `drag …`, `wait s`, `done "…"`, `ask "…"`), coordinates normalised 0–1000, each preceded by a declared-intent comment. Anything outside the grammar is rejected before it can do anything.
+1. **Capture** — screenshot downscaled (1280px local / 1024px API) and JPEG-encoded, sent to the planner only when the screen actually changed; an unchanged screen sends a short "screen unchanged" note instead of the same image again.
+2. **Planner** — `qwen3-vl:8b` via Ollama on localhost by default, or an API model if you switch provider (below). Replies **stream token-by-token** and each command line is gated and executed the moment it lands, while the model is still writing the rest. Strict grammar, one command per line (`click x y`, `type "…"`, `press key`, `scroll dy`, `drag …`, `wait s`, `done "…"`, `ask "…"`), coordinates normalised 0–1000, each preceded by a declared-intent comment. Anything outside the grammar is rejected before it can do anything. Trivial commands — "scroll down", "press enter", "open SEEK", "stop" — are **instant**: pattern-matched locally, zero model call, still through the safety gate.
 3. **Safety gate** — deterministic classification of every command:
    - **Safe**: scroll, wait, ordinary clicks/typing → execute.
    - **Confirm**: send/submit/delete/buy/pay/log in/apply…, typing personal details into forms, Enter right after typing → pause and ask the human. No answer = no.
@@ -48,6 +48,50 @@ bunkidive doctor
 bunkidive ui --web             # the interface (opens in your browser)
 bunkidive run "Open the browser and go to github.com/bunki-dev/roomsense"
 ```
+
+## Latency — and the optional API planner
+
+BunkiDive is built to feel fast even on a local 8B model:
+
+- **Streaming dispatch** — commands execute line-by-line as the model
+  writes them, not after the full reply. A BLOCKED command aborts the
+  rest of that reply and replans.
+- **Instant commands** — scroll / press / open a known site or app /
+  wait / stop / dictated typing skip the model entirely (~10ms),
+  badged ⚡ INSTANT in the interface. Anything needing eyes falls
+  through to the planner.
+- **Small frames** — JPEG at quality 72, 1024px for API providers:
+  in the offline eval a 1920×1080 screenshot-ish frame encodes to
+  ~40KiB vs ~206KiB PNG (5.1× smaller upload/vision-encode).
+- **Warm model** — Ollama `keep_alive` plus a warm-up ping when the
+  interface loads, so the first step isn't a cold VRAM load.
+- **Prompt diet** — ~172-token system+user prompt, last 5 history
+  steps, latest frame only, output capped at 220 tokens.
+- **Timing HUD** — every agent bubble carries capture / first-token /
+  command-ready / execute / total chips, and the header shows the
+  last step's total and provider. Measure, don't guess.
+
+**Want it faster still? Add an API planner.** In the interface
+Details drawer (or `--provider` on the CLI, or `provider =` in
+config.toml) switch from Local to OpenAI, Anthropic, Gemini,
+OpenRouter, or any OpenAI-compatible endpoint, paste your API key,
+and pick a model. The key is stored only on this PC
+(`~/.bunkidive/keys.json`, owner-only permissions; env vars like
+`OPENAI_API_KEY` also work), shown only masked, never logged.
+Plain-English warning, also shown in the interface whenever API
+mode is on: **screen images go to that provider — faster, but not
+private and costs tokens.** The safety gate, audit log and kill
+switch stay local and deterministic whichever planner you use —
+hybrid by design: API for speed, local rules for safety.
+
+Expected latency (**estimates to verify on your hardware**, not
+measurements): local 8B roughly 1–3s per planning step today,
+with streaming + instant commands cutting *perceived* latency hard
+(first action lands well before the reply finishes; trivial
+commands are ~10ms). A frontier API model typically returns its
+first token in well under a second and a full short command list
+in ~0.5–1.5s depending on provider/model/network. The timing HUD
+shows your real numbers — publish-worthy once measured.
 
 ## Interface — the conversation is the interface
 
@@ -86,7 +130,12 @@ language, original implementation: voice first, minimal chrome.
   (Esc twice, or Ctrl+Alt+Q anywhere on the PC).
 - Preset chips (SEEK saved jobs, GitHub, roomsense, LinkedIn, Coles)
   sit above the input; the raw command feed, audit log tail and
-  settings (model, pace) live in a collapsible **Details** drawer.
+  settings live in a collapsible **Details** drawer — including the
+  **provider switcher** (Local / OpenAI / Anthropic / Gemini /
+  OpenRouter / Custom) with masked API-key field and the privacy
+  warning whenever API mode is on.
+- **Latency strip** in the header (⚡ last-step ms + provider) and
+  per-bubble timing chips, so slow steps are visible, not vibes.
 
 No demo handy? `bunkidive ui --web --demo` runs the same interface
 against a scripted planner and fake frames — always dry-run, clearly
@@ -110,17 +159,21 @@ The deterministic core is scored offline — no screen, no model, no network (`b
 | Coordinate mapping | 5/5 | incl. multi-monitor offsets |
 | Change gate | 5/5 | identical frames never re-sent to the planner |
 | End-to-end loop (fakes) | 7/7 | blocked step + grammar rejection + clean audit log |
-| **Total** | **72/72** | offline/unit evals of the deterministic core |
+| Streaming dispatch | 2/2 | time-to-first-command 121ms streaming vs ~260ms batch (fake planner, 20ms/chunk); split-line parsing |
+| Instant commands | 11/11 | zero-model-call matches; anything needing eyes falls through |
+| Frame encoding | 1/1 | JPEG 1024px q72 ~40KiB vs PNG ~206KiB on a screenshot-ish frame |
+| Prompt size | 1/1 | system+user ~172 tokens, history capped, latest frame only |
+| **Total** | **87/87** | original deterministic suites 72/72 + latency suite 15/15 |
 
-36 unit tests pass (including narration templates for every command/gate combo and web-interface conversation/confirm/guide/stop tests against the real server in demo mode) (`python -m unittest discover -s tests`, or pytest). These numbers say the guardrails do what they're told. They say **nothing** about how well an 8B local vision model reads real screens — that needs hardware-in-the-loop testing on the target PC, which is the next milestone: labelled tasks, success rate, steps-to-complete, misclick rate, published here whether flattering or not.
+49 unit tests pass (narration templates, web-interface conversation/confirm/guide/stop against the real server in demo mode, streaming parser split-chunks, provider request shaping with mocked HTTP for Ollama/OpenAI/Anthropic, API-key redaction in state/audit, instant-command safety routing) (`python -m unittest discover -s tests`, or pytest). These numbers say the guardrails do what they're told. They say **nothing** about how well an 8B local vision model reads real screens — that needs hardware-in-the-loop testing on the target PC, which is the next milestone: labelled tasks, success rate, steps-to-complete, misclick rate, published here whether flattering or not.
 
 ## Honest limitations
 
-- **Not Skydive speed.** Skydive streams video to a frontier model. A local 8B vision model on a 12GB card means roughly 1–3 seconds per step and occasional misclicks on dense screens. Simple, well-labelled UIs: good. Long fragile workflows: expect retries.
+- **Not Skydive speed on the local model.** Skydive streams video to a frontier model. A local 8B vision model on a 12GB card means roughly 1–3 seconds per planning step (streaming + instant commands hide much of it) and occasional misclicks on dense screens. The optional API planner closes most of the speed gap at the cost of privacy + tokens — estimates above, verify with the timing HUD on your hardware. Simple, well-labelled UIs: good. Long fragile workflows: expect retries.
 - **Windows-first, preview-grade.** Unsigned, no installer yet. Background mode (acting without moving your real pointer) is out of scope for v1 — it drives your actual mouse and keyboard, so don't fight it for the pointer mid-task.
 - **DPI scaling** can offset clicks at 125%/150% display scaling; run the target monitor at 100% or set DPI awareness if clicks land off.
 - **The safety gate is pattern matching**, not understanding. It errs toward asking, and hard-blocks the unforgivable stuff, but it is not a proof. Dry-run first, confirmations on, kill switch in reach.
-- The planner is only as private as your Ollama bind address — keep it on localhost (the default).
+- The local planner is only as private as your Ollama bind address — keep it on localhost (the default). API mode is explicitly not private: screen images go to the provider. API keys live only on this PC and are never logged, but treat the keys file like any credential file.
 
 ## Roadmap
 

@@ -1,4 +1,10 @@
-"""Agent loop: capture -> plan -> safety gate -> execute -> repeat.
+"""Agent loop: capture -> stream-plan -> safety gate -> execute.
+
+Latency shape: instant commands (scroll/open/press/stop…) skip the
+model entirely; everything else streams — each command line is
+gated and executed the moment it lands, while the model is still
+writing the rest of its reply. Unchanged screens send a short note
+instead of resending the same JPEG.
 
 The loop is UI-agnostic: confirmation and status go through callbacks,
 so the Tkinter overlay, the CLI, and the eval harness all drive the
@@ -13,7 +19,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from .audit import AuditLog
-from .capture import ChangeGate, Frame
+from .capture import ChangeGate, Frame, changed_bbox, crop_jpeg_b64
 from .config import Config
 from .grammar import Command
 from .narration import narrate
@@ -78,6 +84,7 @@ class Agent:
         self.stop_event = threading.Event()
         self._gate = ChangeGate(config.change_threshold)
         self._event_seq = 0
+        self.last_latency: dict = {}
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -88,7 +95,8 @@ class Agent:
 
     def _emit(self, event_id: int, planned: PlannedStep | None,
               verdict: str, reason: str, outcome: str, state: str,
-              raw_command: str = "") -> None:
+              raw_command: str = "", timing: dict | None = None,
+              instant: bool = False) -> None:
         cmd = planned.command if planned else None
         intent = planned.intent if planned else ""
         guide = bool(getattr(self.cfg, "guide_mode", False))
@@ -111,14 +119,131 @@ class Agent:
             "dry_run": self.cfg.dry_run,
             "guide": guide,
             "target": target,
+            "instant": instant,
+            "provider": getattr(self.planner, "provider_label", "Local"),
+            "timing": timing or {},
         })
+
+    # -- one command through the gate -----------------------------------
+    def _dispatch(self, task: str, planned: PlannedStep, frame,
+                  result: RunResult, previous: Command | None,
+                  timing: dict, instant: bool = False) -> str:
+        """Gate + execute one command. Returns an outcome tag:
+        executed|blocked|declined|done|ask|stopped. Sets result
+        status/summary for done/ask/stopped."""
+        cmd = planned.command
+        event_id = self._next_id()
+        if cmd.verb == "done":
+            self._log(task, planned, "safe", "task complete", frame, "done")
+            self._emit(event_id, planned, "done", "task complete",
+                       cmd.args[0], "done", timing=timing, instant=instant)
+            result.status, result.summary = "done", cmd.args[0]
+            return "done"
+        if cmd.verb == "ask":
+            self._log(task, planned, "safe", "needs human", frame, "asked")
+            self._emit(event_id, planned, "ask", "needs human",
+                       cmd.args[0], "asked", timing=timing, instant=instant)
+            result.status, result.summary = "ask", cmd.args[0]
+            return "ask"
+
+        decision = classify(cmd, GateContext(
+            intent=planned.intent,
+            target_label=planned.intent,
+            previous=previous,
+            allowlist_apps=self.cfg.allowlist_apps,
+        ))
+        if decision.verdict is Verdict.BLOCKED:
+            result.steps_blocked += 1
+            self._log(task, planned, "blocked", decision.reason, frame,
+                      "not executed")
+            self._emit(event_id, planned, "blocked", decision.reason,
+                       "not executed", "blocked", timing=timing,
+                       instant=instant)
+            result.history.append(
+                f"BLOCKED {cmd} ({decision.reason}) — choose another way")
+            return "blocked"
+
+        if decision.verdict is Verdict.CONFIRM:
+            self.status(f"Confirm? {cmd} — {decision.reason}")
+            self._emit(event_id, planned, "confirm", decision.reason,
+                       "waiting for you…", "pending", timing=timing,
+                       instant=instant)
+            if not self.confirm(planned, decision.reason):
+                result.steps_declined += 1
+                self._log(task, planned, "confirm", decision.reason, frame,
+                          "declined by human")
+                self._emit(event_id, planned, "confirm", decision.reason,
+                           "declined by human", "declined", timing=timing,
+                           instant=instant)
+                result.history.append(
+                    f"human declined {cmd} ({decision.reason})")
+                return "declined"
+
+        self.status(f"{'[dry-run] ' if self.cfg.dry_run else ''}{cmd}")
+        t_exec = time.perf_counter()
+        outcome = self.executor.execute(cmd, frame)
+        timing = {**timing,
+                  "execute_ms": round((time.perf_counter() - t_exec) * 1000)}
+        timing["total_ms"] = round(
+            timing.get("capture_ms", 0) + timing.get("command_ready_ms", 0)
+            + timing["execute_ms"])
+        self.last_latency = {**timing, "instant": instant,
+                             "provider": getattr(
+                                 self.planner, "provider_label", "Local")}
+        result.steps_executed += 1
+        self._log(task, planned, decision.verdict.value, decision.reason,
+                  frame, outcome)
+        self._emit(event_id, planned, decision.verdict.value,
+                   decision.reason, outcome, "executed", timing=timing,
+                   instant=instant)
+        result.history.append(f"{cmd} -> {outcome}")
+        return "executed"
+
+    def _run_instant(self, task: str, match) -> RunResult:
+        """Zero-model-call path: same gate, same audit, ~instant."""
+        from .grammar import Command as _Cmd
+        result = RunResult(status="done", summary=match.summary)
+        if match.stop:
+            result.status = "stopped"
+            return result
+        # No screenshot at all: instant verbs (scroll/press/open/wait/
+        # type) need no coordinates, so capture would be pure latency.
+        frame = None
+        capture_ms = 0
+        previous = None
+        for planned in match.steps:
+            timing = {"capture_ms": capture_ms, "first_token_ms": 0,
+                      "command_ready_ms": 0}
+            outcome = self._dispatch(task, planned, frame, result, previous,
+                                     timing, instant=True)
+            previous = planned.command
+            if outcome == "blocked":
+                result.status = "ask"
+                result.summary = ("That one's blocked by the safety gate — "
+                                  "I won't do it even when asked directly.")
+                return result
+            if outcome == "declined":
+                result.status = "ask"
+                result.summary = "OK, I won't do that."
+                return result
+        return result
 
     def run(self, task: str) -> RunResult:
         self.stop_event.clear()
         self._gate.reset()
+        self.last_latency = {}
+        # Instant fast-path: scroll/open/press/wait/stop/type with no
+        # model call at all — still through the safety gate.
+        from .instant import match_instant
+        from .presets import load_presets
+        instant = match_instant(task, load_presets())
+        if instant is not None:
+            return self._run_instant(task, instant)
+
         result = RunResult(status="max_steps")
         previous: Command | None = None
         frame: Frame | None = None
+        unchanged_streak = 0
 
         for step_no in range(self.cfg.max_steps):
             if self.stop_event.is_set():
@@ -126,111 +251,103 @@ class Agent:
                 result.summary = "Stopped by kill switch."
                 return result
 
+            t_cap = time.perf_counter()
             grabbed = self.capture.grab()
+            capture_ms = round((time.perf_counter() - t_cap) * 1000)
             self.on_frame(grabbed)
-            # Change gate: unchanged screen -> reuse last frame, tell the
-            # planner nothing moved (history note) instead of resending.
+            # Change gate: unchanged screen -> don't resend the JPEG;
+            # send a short note instead (resend every Nth time so the
+            # planner never goes blind for long).
+            send_frame = grabbed
+            frame_unchanged = False
             if self._gate.should_send(grabbed, force=frame is None):
+                if (frame is not None and getattr(self.cfg, "crop_changed",
+                                                  False)):
+                    bbox = changed_bbox(frame.png_bytes, grabbed.png_bytes)
+                    if bbox:
+                        grabbed.crop_b64 = crop_jpeg_b64(
+                            grabbed.png_bytes, bbox)
                 frame = grabbed
+                unchanged_streak = 0
             else:
-                result.history.append("(screen unchanged)")
+                unchanged_streak += 1
+                if unchanged_streak >= max(
+                        1, getattr(self.cfg, "unchanged_resend_every", 3)):
+                    frame = grabbed
+                    unchanged_streak = 0
+                else:
+                    send_frame = None
+                    frame_unchanged = True
+                    result.history.append("(screen unchanged)")
 
             self.status(f"Step {step_no + 1}: planning…")
+            first_token_ms: float | None = None
+            got_step = False
+            aborted = False
             try:
-                plan = self.planner.plan(task, frame, result.history)
+                stream = self.planner.plan_stream(
+                    task, send_frame, result.history,
+                    frame_unchanged=frame_unchanged)
+                for event in stream:
+                    if self.stop_event.is_set():
+                        result.status = "stopped"
+                        result.summary = "Stopped by kill switch."
+                        stream.close()
+                        return result
+                    if event.kind == "token":
+                        first_token_ms = event.at_ms
+                        continue
+                    if event.kind == "rejected":
+                        self.audit.record(
+                            task=task, command=event.rejected, intent="",
+                            verdict="rejected-grammar",
+                            reason="outside command grammar",
+                            frame_sha256=frame.sha256 if frame else "",
+                            dry_run=self.cfg.dry_run,
+                            outcome="not executed")
+                        result.history.append(
+                            f"rejected (grammar): {event.rejected}")
+                        self._emit(self._next_id(), None, "rejected",
+                                   "outside command grammar", "not executed",
+                                   "rejected", raw_command=event.rejected)
+                        continue
+                    planned = event.step
+                    if planned is None:
+                        continue
+                    got_step = True
+                    timing = {
+                        "capture_ms": capture_ms,
+                        "first_token_ms": (round(first_token_ms)
+                                           if first_token_ms is not None
+                                           else None),
+                        "command_ready_ms": round(event.at_ms),
+                        "frame_kib": (round(len(send_frame.image_bytes)
+                                            / 1024)
+                                      if send_frame else 0),
+                        "frame_unchanged": frame_unchanged,
+                    }
+                    outcome = self._dispatch(
+                        task, planned, frame, result, previous, timing)
+                    previous = planned.command
+                    if outcome in ("done", "ask"):
+                        stream.close()
+                        return result
+                    if outcome == "blocked":
+                        # Abort the rest of this reply; replan with the
+                        # block in history instead of executing a plan
+                        # that assumed the blocked step happened.
+                        stream.close()
+                        aborted = True
+                        break
+                    if outcome == "executed" and self.cfg.step_pause_s:
+                        time.sleep(self.cfg.step_pause_s)
             except RuntimeError as exc:
                 result.status = "error"
                 result.summary = str(exc)
                 return result
 
-            for bad in plan.rejected:
-                self.audit.record(
-                    task=task, command=bad, intent="",
-                    verdict="rejected-grammar",
-                    reason="outside command grammar",
-                    frame_sha256=frame.sha256 if frame else "",
-                    dry_run=self.cfg.dry_run, outcome="not executed",
-                )
-                result.history.append(f"rejected (grammar): {bad}")
-                self._emit(self._next_id(), None, "rejected",
-                           "outside command grammar", "not executed",
-                           "rejected", raw_command=bad)
-
-            if not plan.steps:
+            if not got_step and not aborted:
                 result.history.append("(planner returned no valid commands)")
-                continue
-
-            for planned in plan.steps:
-                if self.stop_event.is_set():
-                    result.status = "stopped"
-                    result.summary = "Stopped by kill switch."
-                    return result
-                cmd = planned.command
-                event_id = self._next_id()
-
-                if cmd.verb == "done":
-                    self._log(task, planned, "safe", "task complete", frame,
-                              "done")
-                    self._emit(event_id, planned, "done", "task complete",
-                               cmd.args[0], "done")
-                    result.status = "done"
-                    result.summary = cmd.args[0]
-                    return result
-                if cmd.verb == "ask":
-                    self._log(task, planned, "safe", "needs human", frame,
-                              "asked")
-                    self._emit(event_id, planned, "ask", "needs human",
-                               cmd.args[0], "asked")
-                    result.status = "ask"
-                    result.summary = cmd.args[0]
-                    return result
-
-                decision = classify(cmd, GateContext(
-                    intent=planned.intent,
-                    target_label=planned.intent,
-                    previous=previous,
-                    allowlist_apps=self.cfg.allowlist_apps,
-                ))
-
-                if decision.verdict is Verdict.BLOCKED:
-                    result.steps_blocked += 1
-                    self._log(task, planned, "blocked", decision.reason,
-                              frame, "not executed")
-                    self._emit(event_id, planned, "blocked",
-                               decision.reason, "not executed", "blocked")
-                    result.history.append(
-                        f"BLOCKED {cmd} ({decision.reason}) — choose another way")
-                    previous = cmd
-                    continue
-
-                if decision.verdict is Verdict.CONFIRM:
-                    self.status(f"Confirm? {cmd} — {decision.reason}")
-                    self._emit(event_id, planned, "confirm",
-                               decision.reason, "waiting for you…",
-                               "pending")
-                    if not self.confirm(planned, decision.reason):
-                        result.steps_declined += 1
-                        self._log(task, planned, "confirm", decision.reason,
-                                  frame, "declined by human")
-                        self._emit(event_id, planned, "confirm",
-                                   decision.reason, "declined by human",
-                                   "declined")
-                        result.history.append(
-                            f"human declined {cmd} ({decision.reason})")
-                        previous = cmd
-                        continue
-
-                self.status(f"{'[dry-run] ' if self.cfg.dry_run else ''}{cmd}")
-                outcome = self.executor.execute(cmd, frame)
-                result.steps_executed += 1
-                self._log(task, planned, decision.verdict.value,
-                          decision.reason, frame, outcome)
-                self._emit(event_id, planned, decision.verdict.value,
-                           decision.reason, outcome, "executed")
-                result.history.append(f"{cmd} -> {outcome}")
-                previous = cmd
-                if self.cfg.step_pause_s:
-                    time.sleep(self.cfg.step_pause_s)
 
         result.summary = f"Reached max_steps={self.cfg.max_steps}."
         return result

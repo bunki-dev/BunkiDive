@@ -90,6 +90,20 @@ def classify(cmd: Command, ctx: GateContext | None = None) -> GateDecision:
     if cmd.verb in ("wait", "scroll", "done", "ask"):
         return GateDecision(Verdict.SAFE, f"{cmd.verb} is read-only")
 
+    if cmd.verb == "open":
+        # Instant-command only (grammar never lets the planner emit it):
+        # http(s) URLs and known app names the user asked for by name.
+        target = str(cmd.args[0]) if cmd.args else ""
+        if _SHELL.search(target) or target.lower().startswith(
+                ("file:", "javascript:", "data:")):
+            return GateDecision(Verdict.BLOCKED, "opening a local/shell target")
+        if target.lower().startswith(("http://", "https://")):
+            if _CREDENTIAL.search(haystack):
+                return GateDecision(Verdict.CONFIRM,
+                                    "opening a credential-related page")
+            return GateDecision(Verdict.SAFE, "open a web page you asked for")
+        return GateDecision(Verdict.SAFE, "open an app you asked for")
+
     if cmd.verb == "type":
         text = cmd.args[0]
         if _SHELL.search(text):

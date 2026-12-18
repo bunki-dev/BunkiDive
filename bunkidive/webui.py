@@ -32,12 +32,15 @@ from .narration import confirm_question, narrate
 from .audit import AuditLog
 from .capture import Frame, downscale_png
 from .config import Config
+from .config import effective_frame_edge, effective_model
 from .executor import DryRunExecutor
-from .planner import FakePlanner, OllamaPlanner, parse_reply
+from .planner import FakePlanner, make_planner, parse_reply
+from .providers import (PROVIDERS, get_provider, is_api, mask_key,
+                        privacy_warning, resolve_api_key, save_api_key)
 from .presets import load_presets
 from .webpage import PAGE
 
-SPEEDS = {"calm": 1.2, "normal": 0.6, "fast": 0.15}
+SPEEDS = {"calm": 1.2, "normal": 0.35, "fast": 0.05}
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")
 MAX_TASK_LEN = 2000
 MAX_FEED = 200
@@ -83,16 +86,13 @@ DEMO_REPLIES = [
 
 
 class DemoPlanner(FakePlanner):
-    """Scripted planner with a human-feeling pause between steps."""
+    """Scripted planner, streamed token-by-token like the real one so
+    the latency chips animate in demo mode too."""
 
     def __init__(self, delay_s: float = 0.9):
-        super().__init__(list(DEMO_REPLIES))
+        super().__init__(list(DEMO_REPLIES), chunk_chars=7,
+                         chunk_delay_s=max(0.01, delay_s / 28))
         self.delay_s = delay_s
-
-    def plan(self, task, frame, history):
-        if self.delay_s:
-            time.sleep(self.delay_s)
-        return super().plan(task, frame, history)
 
     def health(self):
         return True, "demo planner (simulated)"
@@ -155,6 +155,17 @@ class WebApp:
         self._health_refreshing = False
         self._demo_audit = MemoryAudit()
         self.presets = load_presets()
+        self.latency: dict = {}
+        if not demo:
+            # Warm the local model in the background so the first task
+            # step isn't a cold VRAM load. API providers need no warm-up.
+            threading.Thread(target=self._warm_up, daemon=True).start()
+
+    def _warm_up(self) -> None:
+        try:
+            make_planner(self.cfg).warm_up()
+        except Exception:  # noqa: BLE001 - best-effort
+            pass
 
     # -- state ---------------------------------------------------------
     def _refresh_health(self) -> None:
@@ -165,8 +176,7 @@ class WebApp:
 
         def work():
             try:
-                self._health = OllamaPlanner(
-                    self.cfg.ollama_url, self.cfg.model).health()
+                self._health = make_planner(self.cfg).health()
             finally:
                 self._health_ts = time.time()
                 self._health_refreshing = False
@@ -182,12 +192,25 @@ class WebApp:
 
     def snapshot(self) -> dict:
         self._refresh_health()
+        provider = get_provider(self.cfg.provider)
+        key = resolve_api_key(provider.id) if not self.demo else ""
         with self.lock:
             return {
                 "demo": self.demo,
                 "ollama_ok": self._health[0],
                 "ollama_detail": self._health[1],
-                "model": self.cfg.model,
+                "provider": provider.id,
+                "provider_label": provider.label,
+                "providers": [{"id": p.id, "label": p.label,
+                               "default_model": p.default_model}
+                              for p in PROVIDERS.values()],
+                "api_mode": is_api(provider.id),
+                "privacy_warning": privacy_warning(provider.id),
+                "key_saved": bool(key),
+                "key_masked": mask_key(key),
+                "api_base_url": self.cfg.api_base_url,
+                "latency": dict(self.latency),
+                "model": effective_model(self.cfg),
                 "dry_run": True if self.demo else self.cfg.dry_run,
                 "speed": self.speed,
                 "running": self.running,
@@ -249,10 +272,19 @@ class WebApp:
                 "cid": f"cmd-{event['id']}", "ts": event["ts"],
                 "role": "agent", "text": event.get("narration", ""),
                 "command": event["command"], "intent": event["intent"],
-                "verdict": event["verdict"], "reason": event["reason"],
+                "verdict": event["verdict"],
+                "reason": event["reason"],
                 "outcome": event["outcome"], "state": event["state"],
                 "target": event.get("target"), "guide": event.get("guide"),
+                "instant": event.get("instant", False),
+                "provider": event.get("provider", ""),
+                "timing": event.get("timing", {}),
             }
+            if event.get("timing", {}).get("total_ms") is not None and \
+                    event.get("state") == "executed":
+                self.latency = {**event["timing"],
+                                "instant": event.get("instant", False),
+                                "provider": event.get("provider", "")}
             for i, old in enumerate(self.conversation):
                 if old.get("cid") == bubble["cid"]:
                     self.conversation[i] = bubble
@@ -287,24 +319,45 @@ class WebApp:
 
     # -- actions ---------------------------------------------------------
     def apply_settings(self, data: dict) -> tuple[int, dict]:
-        model = str(data.get("model", self.cfg.model)).strip()
         speed = str(data.get("speed", self.speed))
-        if not _MODEL_RE.match(model):
-            return 400, {"error": "Model name looks invalid."}
         if speed not in SPEEDS:
             return 400, {"error": "Speed must be calm, normal or fast."}
+        provider_id = str(data.get("provider", self.cfg.provider)).strip()
+        try:
+            provider = get_provider(provider_id)
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
+        model = str(data.get("model", "")).strip()
+        if model and not _MODEL_RE.match(model):
+            return 400, {"error": "Model name looks invalid."}
+        base_url = str(data.get("api_base_url", self.cfg.api_base_url)).strip()
+        if base_url and not base_url.startswith(("http://", "https://")):
+            return 400, {"error": "Base URL must start with http:// or https://"}
+        api_key = str(data.get("api_key", "")).strip()
         with self.lock:
             if self.running:
                 return 409, {"error": "Settings are locked while a task runs "
                                       "— STOP first."}
-            self.cfg.model = model
+            self.cfg.provider = provider.id
+            if provider.kind == "ollama":
+                if model:
+                    self.cfg.model = model
+            else:
+                self.cfg.provider_model = model
+                self.cfg.api_base_url = base_url
+                if api_key and not self.demo:
+                    # Stored only on this PC; never echoed back.
+                    save_api_key(provider.id, api_key)
             self.cfg.dry_run = bool(data.get("dry_run", self.cfg.dry_run))
             if "guide" in data:
                 self.cfg.guide_mode = bool(data["guide"])
             self.cfg.step_pause_s = SPEEDS[speed]
             self.speed = speed
-            self._health_ts = 0.0     # re-check health for the new model
-        return 200, {"ok": True}
+            self._health_ts = 0.0     # re-check health for the new setup
+        if not self.demo and provider.kind == "ollama":
+            threading.Thread(target=self._warm_up, daemon=True).start()
+        return 200, {"ok": True,
+                     "privacy_warning": privacy_warning(provider.id)}
 
     def start_task(self, data: dict) -> tuple[int, dict]:
         task = str(data.get("task", "")).strip()
@@ -336,9 +389,7 @@ class WebApp:
                          DryRunExecutor(), audit=self._demo_audit,
                          confirm=self._confirm, status=self._on_status,
                          on_command=self._on_command, on_frame=self._on_frame)
-        planner = OllamaPlanner(self.cfg.ollama_url, self.cfg.model,
-                                self.cfg.planner_timeout_s,
-                                self.cfg.temperature)
+        planner = make_planner(self.cfg)
         ok, detail = planner.health()
         self._health = (ok, detail)
         self._health_ts = time.time()
@@ -346,7 +397,9 @@ class WebApp:
             raise RuntimeError(detail)
         from .capture import ScreenCapture
         from .executor import PyAutoGuiExecutor
-        capture = ScreenCapture(self.cfg.monitor, self.cfg.frame_long_edge)
+        capture = ScreenCapture(self.cfg.monitor,
+                                effective_frame_edge(self.cfg),
+                                jpeg_quality=self.cfg.jpeg_quality)
         # Guide mode only points/draws and narrates — never clicks.
         executor = (DryRunExecutor()
                     if (self.cfg.dry_run or self.cfg.guide_mode)

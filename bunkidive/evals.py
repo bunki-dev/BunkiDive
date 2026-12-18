@@ -8,6 +8,11 @@ Scores the parts that must never be wrong:
   4. Change gate           — identical frames suppressed, changes sent
   5. End-to-end loop       — fake planner + fake screen through Agent,
                              dry-run, with a blocked step in the middle
+  6. Latency (offline)     — streaming time-to-first-command vs batch,
+                             instant-command coverage, JPEG frame size,
+                             prompt size. Measured with a fake streaming
+                             planner; real model latency is hardware-
+                             in-the-loop territory (README).
 
 Run:  python -m bunkidive.evals     (or: bunkidive evals)
 Numbers are offline/unit evals of the deterministic core. They say
@@ -26,7 +31,9 @@ from .capture import ChangeGate, Frame
 from .config import Config
 from .executor import DryRunExecutor, to_pixels
 from .grammar import Command, GrammarError, parse_line
-from .planner import FakePlanner
+from .instant import match_instant
+from .planner import (SYSTEM_PROMPT, FakePlanner, StreamParser,
+                      approx_tokens, build_user_text, parse_reply)
 from .safety import GateContext, Verdict, classify
 
 
@@ -200,9 +207,109 @@ def eval_loop() -> Score:
                  "blocked step + grammar rejection + clean audit log")
 
 
+# --- 6. Latency (offline, measured with fakes) -------------------------------
+def _noisy_png(width: int = 1920, height: int = 1080) -> bytes:
+    """Screenshot-ish test image: gradients, blocks, speckle."""
+    import io
+    import random
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return b""
+    rng = random.Random(7)
+    img = Image.new("RGB", (width, height), (14, 20, 38))
+    draw = ImageDraw.Draw(img)
+    for i in range(90):
+        x, y = rng.randrange(width - 420), rng.randrange(height - 60)
+        draw.rectangle([x, y, x + rng.randrange(120, 420), y + 34],
+                       fill=(rng.randrange(30, 90), rng.randrange(40, 110),
+                             rng.randrange(80, 170)))
+    for _ in range(9000):
+        x, y = rng.randrange(width), rng.randrange(height)
+        draw.point((x, y), fill=(rng.randrange(256),) * 3)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def eval_latency() -> list[Score]:
+    import time
+
+    from .capture import encode_jpeg
+
+    scores: list[Score] = []
+    reply = ("# intent: click the Search button\nclick 512 340\n"
+             "# intent: scroll results\nscroll 300\n"
+             'done "found 3 roles"')
+    # Streaming: first command dispatched as soon as its line lands.
+    # Batch (old path): nothing until the whole reply arrives.
+    chunk_delay = 0.02
+    fake = FakePlanner([reply], chunk_chars=8, chunk_delay_s=chunk_delay)
+    t0 = time.perf_counter()
+    stream_ttfc = None
+    for event in fake.plan_stream("task", None, []):
+        if event.kind == "step":
+            stream_ttfc = (time.perf_counter() - t0) * 1000
+            break
+    chunks = max(1, len(reply) // 8)
+    batch_ttfc = chunks * chunk_delay * 1000  # old path waits for all
+    parser = StreamParser()
+    split_ok = True
+    got = []
+    for i in range(0, len(reply), 3):       # awkward 3-char splits
+        got += [e for e in parser.feed(reply[i:i + 3]) if e.kind == "step"]
+    got += [e for e in parser.flush() if e.kind == "step"]
+    split_ok = [str(e.step.command) for e in got] == \
+        [str(s.command) for s in parse_reply(reply).steps]
+    scores.append(Score(
+        "streaming dispatch", 2 if (stream_ttfc is not None
+                                    and stream_ttfc < batch_ttfc
+                                    and split_ok) else 0, 2,
+        f"time-to-first-command {stream_ttfc:.0f}ms streaming vs "
+        f"~{batch_ttfc:.0f}ms batch (fake planner, {chunk_delay*1000:.0f}ms/"
+        f"chunk); split-line parsing {'ok' if split_ok else 'BROKEN'}"))
+
+    instant_cases = [
+        ("scroll down", True), ("scroll up a bit", True),
+        ("press enter", True), ("page down", True),
+        ("open seek", True), ("open github.com/bunki-dev", True),
+        ("stop", True), ("wait 3 seconds", True),
+        ("open the saved jobs and tell me what's new", False),
+        ("click the Send application button", False),
+        ("find me AI roles under 180k", False),
+    ]
+    passed = sum((match_instant(t) is not None) is want
+                 for t, want in instant_cases)
+    scores.append(Score(
+        "instant commands", passed, len(instant_cases),
+        "zero-model-call matches; anything needing eyes falls through"))
+
+    png = _noisy_png()
+    if png:
+        from .capture import downscale_png
+        t0 = time.perf_counter()
+        jpeg, _w, _h = encode_jpeg(png, 1024, 72)
+        enc_ms = (time.perf_counter() - t0) * 1000
+        png_small, _w2, _h2 = downscale_png(png, 1024)
+        ok = bool(jpeg) and len(jpeg) < len(png_small)
+        scores.append(Score(
+            "frame encoding", 1 if ok else 0, 1,
+            f"1920x1080 screenshot-ish frame -> JPEG 1024px q72 "
+            f"{len(jpeg)//1024}KiB in {enc_ms:.0f}ms vs PNG "
+            f"{len(png_small)//1024}KiB ({len(png_small)/max(1,len(jpeg)):.1f}x "
+            f"smaller upload/encode)"))
+    prompt = SYSTEM_PROMPT + build_user_text(
+        "Open SEEK saved jobs", ["click 1 2 -> ok"] * 20, history_n=5)
+    scores.append(Score(
+        "prompt size", 1 if approx_tokens(prompt) < 220 else 0, 1,
+        f"system+user ~{approx_tokens(prompt)} tokens (history capped "
+        f"at last 5, latest frame only)"))
+    return scores
+
+
 def run_evals() -> list[Score]:
     return [eval_grammar(), eval_safety(), eval_coords(),
-            eval_change_gate(), eval_loop()]
+            eval_change_gate(), eval_loop(), *eval_latency()]
 
 
 def main() -> int:
