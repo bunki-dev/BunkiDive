@@ -22,6 +22,27 @@ from .safety import GateContext, Verdict, classify
 # confirm(step, reason) -> True to proceed. Default: refuse.
 ConfirmFn = Callable[[PlannedStep, str], bool]
 StatusFn = Callable[[str], None]
+# on_command(event dict) — live feed for interfaces. Event keys:
+#   id, ts, command (display-safe), intent, verdict
+#   (safe|confirm|blocked|rejected|done|ask), reason, outcome, state
+#   (pending|executed|declined|blocked|rejected|done|asked), dry_run
+CommandFn = Callable[[dict], None]
+# on_frame(frame) — latest captured frame, for a preview pane. The frame
+# is served from memory by the UI; it is never written to disk.
+FrameFn = Callable[[Frame], None]
+
+
+def display_command(cmd: Command, verdict: str = "") -> str:
+    """Command text safe to show in a UI feed.
+
+    Typed text is shown (it is on the user's own screen anyway) except
+    when the gate blocked it as a credential/payment attempt — then it
+    is redacted, same principle as the audit log.
+    """
+    if cmd.verb == "type" and verdict == "blocked":
+        return f"type <redacted, {len(cmd.args[0])} chars>"
+    shown = str(cmd)
+    return shown if len(shown) <= 140 else shown[:137] + "…"
 
 
 @dataclass
@@ -38,7 +59,9 @@ class Agent:
     def __init__(self, config: Config, planner, capture, executor,
                  audit: AuditLog | None = None,
                  confirm: ConfirmFn | None = None,
-                 status: StatusFn | None = None):
+                 status: StatusFn | None = None,
+                 on_command: CommandFn | None = None,
+                 on_frame: FrameFn | None = None):
         self.cfg = config
         self.planner = planner
         self.capture = capture          # object with .grab() -> Frame
@@ -46,11 +69,35 @@ class Agent:
         self.audit = audit or AuditLog(config.audit_path)
         self.confirm = confirm or (lambda step, reason: False)
         self.status = status or (lambda msg: None)
+        self.on_command = on_command or (lambda event: None)
+        self.on_frame = on_frame or (lambda frame: None)
         self.stop_event = threading.Event()
         self._gate = ChangeGate(config.change_threshold)
+        self._event_seq = 0
 
     def stop(self) -> None:
         self.stop_event.set()
+
+    def _next_id(self) -> int:
+        self._event_seq += 1
+        return self._event_seq
+
+    def _emit(self, event_id: int, planned: PlannedStep | None,
+              verdict: str, reason: str, outcome: str, state: str,
+              raw_command: str = "") -> None:
+        cmd = planned.command if planned else None
+        self.on_command({
+            "id": event_id,
+            "ts": time.time(),
+            "command": (display_command(cmd, verdict) if cmd
+                        else raw_command[:140]),
+            "intent": planned.intent if planned else "",
+            "verdict": verdict,
+            "reason": reason,
+            "outcome": outcome,
+            "state": state,
+            "dry_run": self.cfg.dry_run,
+        })
 
     def run(self, task: str) -> RunResult:
         self.stop_event.clear()
@@ -66,6 +113,7 @@ class Agent:
                 return result
 
             grabbed = self.capture.grab()
+            self.on_frame(grabbed)
             # Change gate: unchanged screen -> reuse last frame, tell the
             # planner nothing moved (history note) instead of resending.
             if self._gate.should_send(grabbed, force=frame is None):
@@ -90,6 +138,9 @@ class Agent:
                     dry_run=self.cfg.dry_run, outcome="not executed",
                 )
                 result.history.append(f"rejected (grammar): {bad}")
+                self._emit(self._next_id(), None, "rejected",
+                           "outside command grammar", "not executed",
+                           "rejected", raw_command=bad)
 
             if not plan.steps:
                 result.history.append("(planner returned no valid commands)")
@@ -101,16 +152,21 @@ class Agent:
                     result.summary = "Stopped by kill switch."
                     return result
                 cmd = planned.command
+                event_id = self._next_id()
 
                 if cmd.verb == "done":
                     self._log(task, planned, "safe", "task complete", frame,
                               "done")
+                    self._emit(event_id, planned, "done", "task complete",
+                               cmd.args[0], "done")
                     result.status = "done"
                     result.summary = cmd.args[0]
                     return result
                 if cmd.verb == "ask":
                     self._log(task, planned, "safe", "needs human", frame,
                               "asked")
+                    self._emit(event_id, planned, "ask", "needs human",
+                               cmd.args[0], "asked")
                     result.status = "ask"
                     result.summary = cmd.args[0]
                     return result
@@ -126,6 +182,8 @@ class Agent:
                     result.steps_blocked += 1
                     self._log(task, planned, "blocked", decision.reason,
                               frame, "not executed")
+                    self._emit(event_id, planned, "blocked",
+                               decision.reason, "not executed", "blocked")
                     result.history.append(
                         f"BLOCKED {cmd} ({decision.reason}) — choose another way")
                     previous = cmd
@@ -133,10 +191,16 @@ class Agent:
 
                 if decision.verdict is Verdict.CONFIRM:
                     self.status(f"Confirm? {cmd} — {decision.reason}")
+                    self._emit(event_id, planned, "confirm",
+                               decision.reason, "waiting for you…",
+                               "pending")
                     if not self.confirm(planned, decision.reason):
                         result.steps_declined += 1
                         self._log(task, planned, "confirm", decision.reason,
                                   frame, "declined by human")
+                        self._emit(event_id, planned, "confirm",
+                                   decision.reason, "declined by human",
+                                   "declined")
                         result.history.append(
                             f"human declined {cmd} ({decision.reason})")
                         previous = cmd
@@ -147,6 +211,8 @@ class Agent:
                 result.steps_executed += 1
                 self._log(task, planned, decision.verdict.value,
                           decision.reason, frame, outcome)
+                self._emit(event_id, planned, decision.verdict.value,
+                           decision.reason, outcome, "executed")
                 result.history.append(f"{cmd} -> {outcome}")
                 previous = cmd
                 if self.cfg.step_pause_s:

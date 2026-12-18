@@ -44,6 +44,9 @@ class Config:
     # Audit (JSONL; hashes only, screenshots are never stored)
     audit_path: str = "bunkidive-audit.jsonl"
 
+    # Web interface (localhost only — never bind beyond 127.0.0.1)
+    web_port: int = 8765
+
     # Voice (optional extra, off by default; local faster-whisper)
     voice_enabled: bool = False
     whisper_model: str = "small.en"

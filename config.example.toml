@@ -21,3 +21,6 @@ allowlist_apps = ["Firefox", "Chrome", "Edge", "Explorer", "Notepad", "VS Code"]
 [voice]
 voice_enabled = false   # needs: pip install 'bunkidive[voice]'
 whisper_model = "small.en"
+
+[web]
+web_port = 8765         # interface at http://127.0.0.1:8765 (localhost only)

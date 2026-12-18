@@ -45,9 +45,32 @@ copy config.example.toml config.toml
 
 # 3. Check everything, then first task in dry-run (the default)
 bunkidive doctor
+bunkidive ui --web             # the interface (opens in your browser)
 bunkidive run "Open the browser and go to github.com/bunki-dev/roomsense"
-bunkidive ui                   # overlay: task box, presets, STOP button
 ```
+
+## Interface
+
+`bunkidive ui --web` serves a proper control room from `127.0.0.1:8765`
+(stdlib only — nothing extra to install, never bound beyond localhost)
+and opens it in your browser:
+
+- **Task box + preset chips** (SEEK saved jobs, GitHub, roomsense, LinkedIn, Coles)
+- **Live command feed** — every planner command with its safety-gate badge
+  (**SAFE / CONFIRM / BLOCKED / REJECTED / DONE**), declared intent, reason and outcome
+- **Confirm card** — when the gate asks, approve or deny in the page; no answer
+  within the timeout counts as no
+- **"What BunkiDive sees"** — latest captured frame, served from memory, never stored
+- **Settings** — planner model, dry-run toggle, pace; locked while a task runs
+- **Audit log tail** and a big red **STOP** (also Esc twice in the page, or
+  Ctrl+Alt+Q anywhere on the PC)
+
+Status chips up top show Ollama connectivity, the model, and whether you are
+in dry-run or live. No demo handy? `bunkidive ui --web --demo` runs the same
+interface against a scripted planner and fake frames — always dry-run,
+clearly badged DEMO, including a blocked password attempt and a confirm-gated
+Send click, so you can see the gate work before trusting it with your screen.
+The original Tkinter overlay remains as a fallback: `bunkidive ui`.
 
 Watch a few dry-runs first — you'll see exactly what it *would* click. When it behaves on your apps, flip `dry_run = false` in `config.toml` (or `bunkidive run --live "…"`), and keep a hand near Esc.
 
@@ -66,7 +89,7 @@ The deterministic core is scored offline — no screen, no model, no network (`b
 | End-to-end loop (fakes) | 7/7 | blocked step + grammar rejection + clean audit log |
 | **Total** | **72/72** | offline/unit evals of the deterministic core |
 
-17 unit tests pass (`python -m unittest discover -s tests`, or pytest). These numbers say the guardrails do what they're told. They say **nothing** about how well an 8B local vision model reads real screens — that needs hardware-in-the-loop testing on the target PC, which is the next milestone: labelled tasks, success rate, steps-to-complete, misclick rate, published here whether flattering or not.
+22 unit tests pass (including web-interface route/confirm/stop tests against the real server in demo mode) (`python -m unittest discover -s tests`, or pytest). These numbers say the guardrails do what they're told. They say **nothing** about how well an 8B local vision model reads real screens — that needs hardware-in-the-loop testing on the target PC, which is the next milestone: labelled tasks, success rate, steps-to-complete, misclick rate, published here whether flattering or not.
 
 ## Honest limitations
 
