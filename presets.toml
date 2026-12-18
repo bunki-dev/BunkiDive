@@ -1,0 +1,7 @@
+# Your preset tasks. Edit freely — the safety gate still applies.
+[presets]
+"SEEK saved jobs" = "Open the browser, go to au.seek.com, open my saved jobs / shortlist, and tell me the newest AI engineer roles listed. Do not apply to anything."
+"My GitHub profile" = "Open the browser and go to github.com/bunki-dev, then tell me which repositories are pinned."
+"roomsense repo" = "Open the browser and go to github.com/bunki-dev/roomsense, then summarise the README's eval scorecard."
+"LinkedIn" = "Open the browser and go to linkedin.com/in/bhanuka-samarakkody, then tell me if there are any new messages or notifications. Do not send or reply to anything."
+"Coles careers" = "Open the browser, go to careers.colesgroup.com.au and search for AI engineer roles in Melbourne. Do not apply to anything."

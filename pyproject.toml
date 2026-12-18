@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bunkidive"
+version = "0.1.0"
+description = "Local-first voice+screen agent for Windows — Skydive-style control with a local Ollama vision model, zero token cost, safety-gated"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = []
+
+[project.optional-dependencies]
+capture = ["mss>=9", "Pillow>=10"]
+control = ["pyautogui>=0.9.54", "pynput>=1.7"]
+voice = ["faster-whisper>=1", "sounddevice", "soundfile"]
+all = ["mss>=9", "Pillow>=10", "pyautogui>=0.9.54", "pynput>=1.7",
+       "faster-whisper>=1", "sounddevice", "soundfile"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+bunkidive = "bunkidive.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["bunkidive*"]

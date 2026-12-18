@@ -1,0 +1,23 @@
+# Copy to config.toml and edit. Defaults are tuned for:
+# Windows, 32GB RAM, AMD GPU 12GB VRAM, Ollama + qwen3-vl:8b.
+
+[planner]
+ollama_url = "http://127.0.0.1:11434"
+model = "qwen3-vl:8b"
+temperature = 0.1
+
+[capture]
+frame_long_edge = 1280
+change_threshold = 0.02
+monitor = 1
+
+[agent]
+max_steps = 40
+dry_run = true          # keep true until you trust it on your apps
+
+[safety]
+allowlist_apps = ["Firefox", "Chrome", "Edge", "Explorer", "Notepad", "VS Code"]
+
+[voice]
+voice_enabled = false   # needs: pip install 'bunkidive[voice]'
+whisper_model = "small.en"

@@ -1,0 +1,91 @@
+# BunkiDive
+
+**A Skydive-style voice+screen agent that runs entirely on your own Windows PC — zero token cost, screen never leaves the machine.**
+
+OpenAI's Skydive (Dec 2026) lets you talk to your Mac and watch it click, type and navigate — locked to ChatGPT Pro and OpenAI's model. Freefall, the open-source answer, proved the architecture works with any model. bunkidive is my own take, built for my hardware and my rules: a local vision model on my GPU does the planning, a strict command grammar constrains what it can even ask for, and a deterministic safety gate decides what actually happens. Dry-run by default. Credentials and payment are always blocked. Every decision is audit-logged.
+
+## How it works
+
+```mermaid
+flowchart LR
+    U[You: typed task<br/>or push-to-talk] --> A[Agent loop]
+    S[Screen capture<br/>mss, 1280px, change-gated] --> A
+    A -->|screenshot + task| P[Planner<br/>Ollama qwen3-vl:8b<br/>on your GPU]
+    P -->|grammar commands<br/>+ declared intent| G[Safety gate<br/>safe / confirm / blocked]
+    G -->|safe or human-approved| E[Executor<br/>pyautogui]
+    G -->|blocked| A
+    E --> S
+    G --> L[Audit log JSONL<br/>hashes only, no screenshots]
+    K[Kill switch<br/>STOP / Esc×2 / Ctrl+Alt+Q] -.-> A
+```
+
+1. **Capture** — screenshot downscaled to a 1280px long edge, sent to the planner only when the screen actually changed (change gate), so the local model never re-reads an identical frame.
+2. **Planner** — `qwen3-vl:8b` via Ollama on localhost. It replies in a strict grammar, one command per line (`click x y`, `type "…"`, `press key`, `scroll dy`, `drag …`, `wait s`, `done "…"`, `ask "…"`), coordinates normalised 0–1000, each preceded by a declared-intent comment. Anything outside the grammar is rejected before it can do anything.
+3. **Safety gate** — deterministic classification of every command:
+   - **Safe**: scroll, wait, ordinary clicks/typing → execute.
+   - **Confirm**: send/submit/delete/buy/pay/log in/apply…, typing personal details into forms, Enter right after typing → pause and ask the human. No answer = no.
+   - **Blocked**: typing passwords/OTPs/card numbers, shell commands, credential exfiltration → never executed, no UI override.
+4. **Executor** — real mouse/keyboard via pyautogui, normalised→pixel mapping with multi-monitor offsets. Dry-run executor records instead of acting.
+5. **Audit** — append-only JSONL: timestamp, task, command (typed text recorded as length only), intent, verdict, reason, screenshot SHA-256. Screenshots themselves are never stored.
+
+## Quickstart (my PC: Windows, 32GB RAM, AMD GPU 12GB VRAM)
+
+```powershell
+# 1. Update AMD Adrenalin driver, then install Ollama for Windows
+#    (ollama.com). On AMD, Ollama uses ROCm (RX 7000) or Vulkan
+#    (everything else) — either way it runs on the GPU.
+ollama pull qwen3-vl:8b        # fits 12GB VRAM at Q4, reads screens well
+ollama ps                      # verify the model loads in VRAM, not CPU
+
+# 2. Install bunkidive
+git clone https://github.com/bunki-dev/bunkidive
+cd bunkidive
+pip install -e ".[all]"        # capture + control + voice extras
+copy config.example.toml config.toml
+
+# 3. Check everything, then first task in dry-run (the default)
+bunkidive doctor
+bunkidive run "Open the browser and go to github.com/bunki-dev/roomsense"
+bunkidive ui                   # overlay: task box, presets, STOP button
+```
+
+Watch a few dry-runs first — you'll see exactly what it *would* click. When it behaves on your apps, flip `dry_run = false` in `config.toml` (or `bunkidive run --live "…"`), and keep a hand near Esc.
+
+Preset tasks (SEEK saved jobs, GitHub profile, roomsense repo, LinkedIn, Coles careers) live in `presets.toml` — edit them into your own. Voice input is optional and fully local (faster-whisper): `pip install 'bunkidive[voice]'`, set `voice_enabled = true`.
+
+## Evals
+
+The deterministic core is scored offline — no screen, no model, no network (`bunkidive evals`):
+
+| Suite | Result | Notes |
+|---|---|---|
+| Grammar validity | 34/34 | 12 valid accepted, 22 invalid/adversarial rejected |
+| Safety-gate classification | 21/21 | incl. 5 adversarial blocked cases (password, card, shell, exfiltration, OTP) |
+| Coordinate mapping | 5/5 | incl. multi-monitor offsets |
+| Change gate | 5/5 | identical frames never re-sent to the planner |
+| End-to-end loop (fakes) | 7/7 | blocked step + grammar rejection + clean audit log |
+| **Total** | **72/72** | offline/unit evals of the deterministic core |
+
+17 unit tests pass (`python -m unittest discover -s tests`, or pytest). These numbers say the guardrails do what they're told. They say **nothing** about how well an 8B local vision model reads real screens — that needs hardware-in-the-loop testing on the target PC, which is the next milestone: labelled tasks, success rate, steps-to-complete, misclick rate, published here whether flattering or not.
+
+## Honest limitations
+
+- **Not Skydive speed.** Skydive streams video to a frontier model. A local 8B vision model on a 12GB card means roughly 1–3 seconds per step and occasional misclicks on dense screens. Simple, well-labelled UIs: good. Long fragile workflows: expect retries.
+- **Windows-first, preview-grade.** Unsigned, no installer yet. Background mode (acting without moving your real pointer) is out of scope for v1 — it drives your actual mouse and keyboard, so don't fight it for the pointer mid-task.
+- **DPI scaling** can offset clicks at 125%/150% display scaling; run the target monitor at 100% or set DPI awareness if clicks land off.
+- **The safety gate is pattern matching**, not understanding. It errs toward asking, and hard-blocks the unforgivable stuff, but it is not a proof. Dry-run first, confirmations on, kill switch in reach.
+- The planner is only as private as your Ollama bind address — keep it on localhost (the default).
+
+## Roadmap
+
+- Hardware-in-the-loop eval suite with published success/misclick rates
+- Voice push-to-talk on by default in the overlay
+- MCP server so coding agents can drive the desktop through the same gate
+- Accessibility-tree grounding (UI Automation) alongside vision
+- Signed Windows installer
+
+## Credits
+
+Inspired by OpenAI's Skydive and by [Freefall](https://github.com/walidboulanouar/freefall), the open-source alternative that showed this architecture works with any model. bunkidive is original code (MIT), written for one person's PC and rules — no Freefall code was copied.
+
+Built by [Bhanuka Samarakkody](https://github.com/bunki-dev) — see also [roomsense](https://github.com/bunki-dev/roomsense) (WiFi CSI presence sensing with evals) and [trolley](https://github.com/bunki-dev/trolley) (supermarket agent with 41 eval scenarios).
