@@ -49,32 +49,55 @@ bunkidive ui --web             # the interface (opens in your browser)
 bunkidive run "Open the browser and go to github.com/bunki-dev/roomsense"
 ```
 
-## Interface
+## Interface — the conversation is the interface
 
-`bunkidive ui --web` serves a proper control room from `127.0.0.1:8765`
-(stdlib only — nothing extra to install, never bound beyond localhost)
-and opens it in your browser:
+`bunkidive ui --web` serves a conversation-first interface from
+`127.0.0.1:8765` (stdlib only — nothing extra to install, never bound
+beyond localhost) and opens it in your browser. Skydive-style UX
+language, original implementation: voice first, minimal chrome.
 
-- **Task box + preset chips** (SEEK saved jobs, GitHub, roomsense, LinkedIn, Coles)
-- **Live command feed** — every planner command with its safety-gate badge
-  (**SAFE / CONFIRM / BLOCKED / REJECTED / DONE**), declared intent, reason and outcome
-- **Confirm card** — when the gate asks, approve or deny in the page; no answer
-  within the timeout counts as no
-- **"What BunkiDive sees"** — latest captured frame, served from memory, never stored
-- **Settings** — planner model, dry-run toggle, pace; locked while a task runs
-- **Audit log tail** and a big red **STOP** (also Esc twice in the page, or
-  Ctrl+Alt+Q anywhere on the PC)
+- **Talking and text, big and impossible to miss.** What you say and
+  what the agent says/does are large chat bubbles centre-stage — you
+  on the right, BunkiDive on the left narrating in plain English
+  ("Opening your saved jobs…", "I need your OK before I click Send.").
+  Each bubble carries its safety badge (**SAFE / CONFIRM / BLOCKED**)
+  and the raw command underneath in small mono text.
+- **Hold to talk.** A huge push-to-talk button with animated waveform
+  rings; your transcript appears in large text as you speak (ghosted
+  while interim, finalised on release, then sent). On your PC the
+  browser's speech recognition is used where available, otherwise the
+  recording is transcribed by local faster-whisper
+  (`pip install 'bunkidive[voice]'`) — audio never leaves the PC.
+  Typing in the large text box works too. **Speak replies** toggle
+  makes the agent talk back aloud (off by default).
+- **Screen view with a companion cursor.** Your screen is prominent,
+  with an animated companion that flies to each target before
+  clicking (eased path, highlight ring, ripple on click) and large
+  live captions overlaid at the bottom — your transcript and the
+  agent's narration, subtitle-style.
+- **Confirm cards in the conversation.** "Can I click the Send
+  application button?" with big Approve/Deny buttons and a countdown.
+  Blocked actions are a clear red bubble: "I won't type passwords —
+  that's blocked."
+- **Guide mode** toggle: the agent only points, draws and narrates —
+  it never clicks or types. Great for "show me where that setting is".
+- **Floating status pill** — Listening… / Thinking… / Acting /
+  Waiting for you — plus a big red **STOP** always visible
+  (Esc twice, or Ctrl+Alt+Q anywhere on the PC).
+- Preset chips (SEEK saved jobs, GitHub, roomsense, LinkedIn, Coles)
+  sit above the input; the raw command feed, audit log tail and
+  settings (model, pace) live in a collapsible **Details** drawer.
 
-Status chips up top show Ollama connectivity, the model, and whether you are
-in dry-run or live. No demo handy? `bunkidive ui --web --demo` runs the same
-interface against a scripted planner and fake frames — always dry-run,
-clearly badged DEMO, including a blocked password attempt and a confirm-gated
-Send click, so you can see the gate work before trusting it with your screen.
-The original Tkinter overlay remains as a fallback: `bunkidive ui`.
+No demo handy? `bunkidive ui --web --demo` runs the same interface
+against a scripted planner and fake frames — always dry-run, clearly
+badged DEMO, including a blocked password attempt and a confirm-gated
+Send click, so you can see the gate work before trusting it with your
+screen. The original Tkinter overlay remains as a fallback:
+`bunkidive ui`.
 
-Watch a few dry-runs first — you'll see exactly what it *would* click. When it behaves on your apps, flip `dry_run = false` in `config.toml` (or `bunkidive run --live "…"`), and keep a hand near Esc.
+Watch a few dry-runs first — you'll see exactly what it *would* click. When it behaves on your apps, flip `dry_run = false` in `config.toml` (or `bunkidive run --live "…"`; `bunkidive run --guide "…"` for guide mode), and keep a hand near Esc.
 
-Preset tasks (SEEK saved jobs, GitHub profile, roomsense repo, LinkedIn, Coles careers) live in `presets.toml` — edit them into your own. Voice input is optional and fully local (faster-whisper): `pip install 'bunkidive[voice]'`, set `voice_enabled = true`.
+Preset tasks (SEEK saved jobs, GitHub profile, roomsense repo, LinkedIn, Coles careers) live in `presets.toml` — edit them into your own.
 
 ## Evals
 
@@ -89,7 +112,7 @@ The deterministic core is scored offline — no screen, no model, no network (`b
 | End-to-end loop (fakes) | 7/7 | blocked step + grammar rejection + clean audit log |
 | **Total** | **72/72** | offline/unit evals of the deterministic core |
 
-22 unit tests pass (including web-interface route/confirm/stop tests against the real server in demo mode) (`python -m unittest discover -s tests`, or pytest). These numbers say the guardrails do what they're told. They say **nothing** about how well an 8B local vision model reads real screens — that needs hardware-in-the-loop testing on the target PC, which is the next milestone: labelled tasks, success rate, steps-to-complete, misclick rate, published here whether flattering or not.
+36 unit tests pass (including narration templates for every command/gate combo and web-interface conversation/confirm/guide/stop tests against the real server in demo mode) (`python -m unittest discover -s tests`, or pytest). These numbers say the guardrails do what they're told. They say **nothing** about how well an 8B local vision model reads real screens — that needs hardware-in-the-loop testing on the target PC, which is the next milestone: labelled tasks, success rate, steps-to-complete, misclick rate, published here whether flattering or not.
 
 ## Honest limitations
 
@@ -102,7 +125,7 @@ The deterministic core is scored offline — no screen, no model, no network (`b
 ## Roadmap
 
 - Hardware-in-the-loop eval suite with published success/misclick rates
-- Voice push-to-talk on by default in the overlay
+- Streaming voice (talk while it acts, interrupt mid-task)
 - MCP server so coding agents can drive the desktop through the same gate
 - Accessibility-tree grounding (UI Automation) alongside vision
 - Signed Windows installer

@@ -35,12 +35,13 @@ def _doctor(cfg) -> int:
     return 0 if ok else 1
 
 
-def _run(cfg, task: str, live: bool) -> int:
+def _run(cfg, task: str, live: bool, guide: bool = False) -> int:
     from .agent import Agent
     from .capture import ScreenCapture
     from .executor import DryRunExecutor, PyAutoGuiExecutor
 
     cfg.dry_run = not live
+    cfg.guide_mode = guide
     planner = OllamaPlanner(cfg.ollama_url, cfg.model,
                             cfg.planner_timeout_s, cfg.temperature)
     ok, detail = planner.health()
@@ -48,7 +49,9 @@ def _run(cfg, task: str, live: bool) -> int:
         print(detail, file=sys.stderr)
         return 1
     capture = ScreenCapture(cfg.monitor, cfg.frame_long_edge)
-    executor = DryRunExecutor() if cfg.dry_run else PyAutoGuiExecutor()
+    # Guide mode only points and narrates — never clicks or types.
+    executor = (DryRunExecutor() if (cfg.dry_run or cfg.guide_mode)
+                else PyAutoGuiExecutor())
 
     def confirm(step, reason):
         print(f"\nCONFIRM: {step.command}\n  intent: {step.intent}\n"
@@ -87,6 +90,8 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("task")
     run_p.add_argument("--live", action="store_true",
                        help="actually click/type (default: dry-run)")
+    run_p.add_argument("--guide", action="store_true",
+                       help="guide mode: point and narrate, never click")
     sub.add_parser("doctor")
     sub.add_parser("evals")
     sub.add_parser("presets")
@@ -104,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "doctor":
         return _doctor(cfg)
     if args.cmd == "run":
-        return _run(cfg, args.task, args.live)
+        return _run(cfg, args.task, args.live, guide=args.guide)
     if args.cmd == "evals":
         from .evals import main as evals_main
         return evals_main()

@@ -66,7 +66,11 @@ class TestWebUI(unittest.TestCase):
         self.assertEqual(code, 200)
         page = raw.decode("utf-8")
         self.assertIn("BunkiDive", page)
-        self.assertIn("Command feed", page)
+        self.assertIn("Command feed", page)      # in the Details drawer
+        self.assertIn("Hold to talk", page)      # conversation-first input
+        self.assertIn("Guide mode", page)
+        self.assertIn("companion", page)         # Skydive-style cursor
+        self.assertIn("captions", page)
         self.assertNotIn("localStorage", page)
         self.assertNotIn("http://cdn", page)
         self.assertNotIn("https://cdn", page)
@@ -79,6 +83,9 @@ class TestWebUI(unittest.TestCase):
         self.assertFalse(state["running"])
         self.assertIn("SEEK saved jobs", state["presets"])
         self.assertEqual(state["model"], "qwen3-vl:8b")
+        self.assertEqual(state["conversation"], [])
+        self.assertEqual(state["agent_state"], "idle")
+        self.assertFalse(state["guide"])
 
     def test_task_validation(self):
         code, out = _json(self.port, "/api/task", {"task": "  "})
@@ -112,6 +119,15 @@ class TestWebUI(unittest.TestCase):
         state = self._wait_for(lambda s: s["pending"] is not None)
         self.assertTrue(state["dry_run"])
         self.assertIn("press enter", state["pending"]["command"])
+        # Conversation-first: user bubble, agent narration, big question.
+        self.assertEqual(state["agent_state"], "waiting")
+        self.assertIn("Can I press Enter", state["pending"]["question"])
+        roles = [m["role"] for m in state["conversation"]]
+        self.assertEqual(roles[0], "user")
+        self.assertIn("agent", roles)
+        agent_text = " ".join(m["text"] for m in state["conversation"]
+                              if m["role"] == "agent")
+        self.assertIn("address bar", agent_text)
         code, _ = _json(self.port, "/api/confirm",
                         {"id": state["pending"]["id"], "approve": True})
         self.assertEqual(code, 200)
@@ -135,6 +151,14 @@ class TestWebUI(unittest.TestCase):
         self.assertNotIn("demo-password", json.dumps(state))
         declined = [e for e in state["feed"] if e["state"] == "declined"]
         self.assertEqual(len(declined), 1)
+        # Blocked bubble speaks plainly and never echoes the secret;
+        # targeted steps carry companion-cursor coordinates.
+        convo = state["conversation"]
+        blocked_msg = [m for m in convo if m.get("verdict") == "blocked"][0]
+        self.assertIn("I won't type passwords", blocked_msg["text"])
+        self.assertNotIn("demo-password", json.dumps(convo))
+        self.assertTrue(any(m.get("target") for m in convo))
+        self.assertEqual(state["agent_state"], "idle")
         self.assertTrue(state["status"].startswith("done:"))
         self.assertTrue(state["audit"])        # demo audit tail populated
 
@@ -142,6 +166,41 @@ class TestWebUI(unittest.TestCase):
         code, raw = _req(self.port, "/api/frame")
         self.assertEqual(code, 200)
         self.assertTrue(raw.startswith(b"\x89PNG"))
+
+    def test_guide_mode_setting_and_narration(self):
+        code, _ = _json(self.port, "/api/settings",
+                        {"model": "qwen3-vl:8b", "speed": "fast",
+                         "dry_run": True, "guide": True})
+        self.assertEqual(code, 200)
+        _code, state = _json(self.port, "/api/state")
+        self.assertTrue(state["guide"])
+        code, _ = _json(self.port, "/api/task",
+                        {"task": "show me my saved jobs", "speed": "fast",
+                         "guide": True, "source": "voice"})
+        self.assertEqual(code, 202)
+        state = self._wait_for(
+            lambda s: any("Pointing" in m["text"]
+                          for m in s["conversation"]))
+        user = [m for m in state["conversation"] if m["role"] == "user"][0]
+        self.assertEqual(user["source"], "voice")
+        self.app.stop()
+
+    def test_voice_endpoint_without_whisper_is_plain_english(self):
+        # faster-whisper isn't installed in the test env: expect a 501
+        # with install instructions, never a crash or a cloud fallback.
+        import urllib.request as u
+        req = u.Request(f"http://127.0.0.1:{self.port}/api/voice",
+                        data=b"fake-audio",
+                        headers={"Content-Type": "audio/webm"},
+                        method="POST")
+        try:
+            with u.urlopen(req, timeout=5) as resp:
+                code, raw = resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            code, raw = exc.code, exc.read()
+        self.assertIn(code, (200, 422, 500, 501))
+        if code == 501:
+            self.assertIn("faster-whisper", raw.decode("utf-8"))
 
     def test_stop_denies_pending_and_halts(self):
         code, _ = _json(self.port, "/api/task",

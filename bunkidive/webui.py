@@ -1,10 +1,14 @@
-"""Web interface: a proper local control room for BunkiDive.
+"""Web interface: conversation-first, Skydive-style, fully local.
 
 `bunkidive ui --web` serves a single-page interface from 127.0.0.1
 (stdlib http.server — zero extra install, never bound beyond
-localhost): task box + presets, live command feed with safety-gate
-badges, confirm approve/deny, latest-frame preview (served from
-memory, never stored), audit tail, settings, and a big red STOP.
+localhost). The conversation IS the interface: what you say (voice
+transcript or typed) and what the agent says/does appear as large
+chat bubbles, with live captions overlaid on a prominent screen view
+where a companion cursor flies to each target. Safety badges,
+confirm cards and blocked bubbles live inside the conversation;
+the raw command feed, audit log and settings sit in a Details
+drawer. Guide mode points and narrates, never clicks.
 
 `bunkidive ui --web --demo` runs the same interface against a scripted
 planner and fake frames — no Ollama, no screen capture, always
@@ -24,6 +28,7 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .agent import Agent, display_command
+from .narration import confirm_question, narrate
 from .audit import AuditLog
 from .capture import Frame, downscale_png
 from .config import Config
@@ -36,6 +41,7 @@ SPEEDS = {"calm": 1.2, "normal": 0.6, "fast": 0.15}
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")
 MAX_TASK_LEN = 2000
 MAX_FEED = 200
+MAX_CONVERSATION = 120
 
 
 # ---------------------------------------------------------------- demo bits
@@ -129,8 +135,12 @@ class WebApp:
         self.demo_delay = demo_delay
         self.lock = threading.Lock()
         self.feed: list[dict] = []
+        self.conversation: list[dict] = []
+        self._conv_seq = 0
+        self._last_action_ts = 0.0
         self.status = ("Demo mode — simulated planner and frames, always "
-                       "dry-run. Press Run task." if demo else
+                       "dry-run. Hold the talk button or type, then send."
+                       if demo else
                        "Idle. Dry-run is on by default.")
         self.running = False
         self.agent: Agent | None = None
@@ -183,13 +193,33 @@ class WebApp:
                 "running": self.running,
                 "status": self.status,
                 "feed": list(self.feed),
-                "pending": ({k: self.pending[k] for k in
-                             ("id", "command", "intent", "reason", "deadline")}
-                            if self.pending else None),
+                "conversation": list(self.conversation),
+                "guide": bool(getattr(self.cfg, "guide_mode", False)),
+                "agent_state": self._agent_state_locked(),
+                "pending": (dict(self.pending) if self.pending else None),
                 "presets": self.presets,
                 "audit": self._audit_tail(),
                 "frame_ts": self.frame_ts,
             }
+
+    def _agent_state_locked(self) -> str:
+        """Floating-pill state: idle|thinking|acting|waiting."""
+        if self.pending:
+            return "waiting"
+        if not self.running:
+            return "idle"
+        if time.time() - self._last_action_ts < 1.6:
+            return "acting"
+        return "thinking"
+
+    def _say(self, role: str, text: str, **extra) -> dict:
+        """Append a conversation bubble (call with lock held)."""
+        self._conv_seq += 1
+        msg = {"cid": self._conv_seq, "ts": time.time(), "role": role,
+               "text": text, **extra}
+        self.conversation.append(msg)
+        del self.conversation[:-MAX_CONVERSATION]
+        return msg
 
     # -- callbacks from the agent --------------------------------------
     def _on_status(self, msg: str) -> None:
@@ -204,12 +234,31 @@ class WebApp:
 
     def _on_command(self, event: dict) -> None:
         with self.lock:
+            if event.get("state") == "executed":
+                self._last_action_ts = time.time()
             for i, old in enumerate(self.feed):
                 if old["id"] == event["id"]:
                     self.feed[i] = event
+                    break
+            else:
+                self.feed.append(event)
+                del self.feed[:-MAX_FEED]
+            # Same event as a conversation bubble, updated in place
+            # (pending confirm -> approved/declined keeps one bubble).
+            bubble = {
+                "cid": f"cmd-{event['id']}", "ts": event["ts"],
+                "role": "agent", "text": event.get("narration", ""),
+                "command": event["command"], "intent": event["intent"],
+                "verdict": event["verdict"], "reason": event["reason"],
+                "outcome": event["outcome"], "state": event["state"],
+                "target": event.get("target"), "guide": event.get("guide"),
+            }
+            for i, old in enumerate(self.conversation):
+                if old.get("cid") == bubble["cid"]:
+                    self.conversation[i] = bubble
                     return
-            self.feed.append(event)
-            del self.feed[:-MAX_FEED]
+            self.conversation.append(bubble)
+            del self.conversation[:-MAX_CONVERSATION]
 
     def _confirm(self, step, reason: str) -> bool:
         event = threading.Event()
@@ -219,6 +268,12 @@ class WebApp:
                 "command": display_command(step.command, "confirm"),
                 "intent": step.intent,
                 "reason": reason,
+                "question": confirm_question(step.command, step.intent,
+                                             reason),
+                "narration": narrate(step.command, step.intent, "confirm",
+                                     reason, "pending",
+                                     guide=bool(getattr(
+                                         self.cfg, "guide_mode", False))),
                 "deadline": time.time() + self.cfg.confirm_timeout_s,
             }
             self._pending_event = event
@@ -244,6 +299,8 @@ class WebApp:
                                       "— STOP first."}
             self.cfg.model = model
             self.cfg.dry_run = bool(data.get("dry_run", self.cfg.dry_run))
+            if "guide" in data:
+                self.cfg.guide_mode = bool(data["guide"])
             self.cfg.step_pause_s = SPEEDS[speed]
             self.speed = speed
             self._health_ts = 0.0     # re-check health for the new model
@@ -263,7 +320,9 @@ class WebApp:
                 return 409, {"error": "A task is already running — STOP it first."}
             self.running = True
             self.feed = []
-            self.status = "Planning…"
+            self._say("user", task,
+                      source=str(data.get("source", "typed"))[:12])
+            self.status = "Thinking…"
         threading.Thread(target=self._run_task, args=(task,),
                          daemon=True).start()
         return 202, {"ok": True}
@@ -288,7 +347,9 @@ class WebApp:
         from .capture import ScreenCapture
         from .executor import PyAutoGuiExecutor
         capture = ScreenCapture(self.cfg.monitor, self.cfg.frame_long_edge)
-        executor = (DryRunExecutor() if self.cfg.dry_run
+        # Guide mode only points/draws and narrates — never clicks.
+        executor = (DryRunExecutor()
+                    if (self.cfg.dry_run or self.cfg.guide_mode)
                     else PyAutoGuiExecutor())
         return Agent(self.cfg, planner, capture, executor,
                      confirm=self._confirm, status=self._on_status,
@@ -298,6 +359,11 @@ class WebApp:
         try:
             self.agent = self._build_agent()
             result = self.agent.run(task)
+            if result.status in ("stopped", "error", "max_steps"):
+                with self.lock:
+                    self._say("agent", result.summary or result.status,
+                              verdict="ask" if result.status != "error"
+                              else "blocked", state=result.status)
             self._on_status(
                 f"{result.status}: {result.summary} "
                 f"({result.steps_executed} executed, "
@@ -319,6 +385,43 @@ class WebApp:
             self._pending_answer = bool(data.get("approve"))
             self._pending_event.set()
         return 200, {"ok": True}
+
+    def transcribe_audio(self, raw: bytes,
+                         content_type: str) -> tuple[int, dict]:
+        """Browser-recorded audio -> local faster-whisper transcript.
+
+        The audio never leaves this PC. 501 with a plain-English fix
+        when the optional voice extra isn't installed; the page then
+        falls back to the browser's own speech recognition / typing.
+        """
+        if not raw:
+            return 400, {"error": "No audio received."}
+        if len(raw) > 12 * 1024 * 1024:
+            return 413, {"error": "Recording too long — keep it under a minute."}
+        suffix = ".webm" if "webm" in content_type else ".wav"
+        try:
+            from .voice import VoiceInput
+            voice = VoiceInput(self.cfg.whisper_model)
+        except RuntimeError as exc:
+            return 501, {"error": str(exc)}
+        import os
+        import tempfile
+        path = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=suffix,
+                                             delete=False) as fh:
+                fh.write(raw)
+                path = fh.name
+            text = voice.transcribe_file(path)
+        except Exception as exc:  # noqa: BLE001
+            return 500, {"error": f"Transcription failed: {exc}"}
+        finally:
+            if path and os.path.exists(path):
+                os.unlink(path)
+        if not text:
+            return 422, {"error": "I couldn't hear that — try again closer "
+                                  "to the mic."}
+        return 200, {"text": text}
 
     def stop(self) -> tuple[int, dict]:
         if self.agent:
@@ -376,6 +479,13 @@ def make_server(app: WebApp, port: int) -> ThreadingHTTPServer:
                 self._json(404, {"error": "not found"})
 
         def do_POST(self):  # noqa: N802 - http.server API
+            if self.path.split("?")[0] == "/api/voice":
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(min(length, 13 * 1024 * 1024))
+                code, out = app.transcribe_audio(
+                    raw, self.headers.get("Content-Type", ""))
+                self._json(code, out)
+                return
             routes = {"/api/task": app.start_task,
                       "/api/confirm": app.answer_confirm,
                       "/api/settings": app.apply_settings,

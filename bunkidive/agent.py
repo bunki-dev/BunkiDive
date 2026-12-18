@@ -16,16 +16,20 @@ from .audit import AuditLog
 from .capture import ChangeGate, Frame
 from .config import Config
 from .grammar import Command
+from .narration import narrate
 from .planner import PlannedStep
 from .safety import GateContext, Verdict, classify
 
 # confirm(step, reason) -> True to proceed. Default: refuse.
 ConfirmFn = Callable[[PlannedStep, str], bool]
 StatusFn = Callable[[str], None]
-# on_command(event dict) — live feed for interfaces. Event keys:
-#   id, ts, command (display-safe), intent, verdict
-#   (safe|confirm|blocked|rejected|done|ask), reason, outcome, state
-#   (pending|executed|declined|blocked|rejected|done|asked), dry_run
+# on_command(event dict) — live conversation/feed events for interfaces.
+# Event keys: id, ts, role ("agent"), narration (plain-English spoken
+# line — the conversation text), command (display-safe), intent,
+# verdict (safe|confirm|blocked|rejected|done|ask), reason, outcome,
+# state (pending|executed|declined|blocked|rejected|done|asked),
+# dry_run, guide, target ({x, y} normalised 0-1000 for click/drag,
+# else None — lets the interface fly its companion cursor there)
 CommandFn = Callable[[dict], None]
 # on_frame(frame) — latest captured frame, for a preview pane. The frame
 # is served from memory by the UI; it is never written to disk.
@@ -86,17 +90,27 @@ class Agent:
               verdict: str, reason: str, outcome: str, state: str,
               raw_command: str = "") -> None:
         cmd = planned.command if planned else None
+        intent = planned.intent if planned else ""
+        guide = bool(getattr(self.cfg, "guide_mode", False))
+        target = None
+        if cmd and cmd.verb in ("click", "drag"):
+            target = {"x": cmd.args[0], "y": cmd.args[1]}
         self.on_command({
             "id": event_id,
             "ts": time.time(),
+            "role": "agent",
+            "narration": narrate(cmd, intent, verdict, reason, state,
+                                 outcome, guide=guide),
             "command": (display_command(cmd, verdict) if cmd
                         else raw_command[:140]),
-            "intent": planned.intent if planned else "",
+            "intent": intent,
             "verdict": verdict,
             "reason": reason,
             "outcome": outcome,
             "state": state,
             "dry_run": self.cfg.dry_run,
+            "guide": guide,
+            "target": target,
         })
 
     def run(self, task: str) -> RunResult:

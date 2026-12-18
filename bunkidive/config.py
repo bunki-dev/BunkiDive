@@ -35,6 +35,7 @@ class Config:
     max_steps: int = 40
     step_pause_s: float = 0.6        # let the UI settle between actions
     dry_run: bool = True             # DEFAULT ON. Flip only when trusted.
+    guide_mode: bool = False         # point/draw + narrate, never click/type
 
     # Safety
     allowlist_apps: tuple = ("Firefox", "Chrome", "Edge", "Explorer",
