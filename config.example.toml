@@ -42,3 +42,9 @@ whisper_model = "small.en"
 
 [web]
 web_port = 8765         # interface at http://127.0.0.1:8765 (localhost only)
+
+[modes]
+mode = "auto"           # auto | screen (vision) | browser (DOM via CDP) | program (Windows UIA)
+browser_cdp_url = "http://127.0.0.1:9222"  # Chrome: --remote-debugging-port=9222
+program_enabled = true  # needs: pip install 'bunkidive[program]' (Windows)
+# fallback_chain = "openai:gpt-5-mini, local:qwen3-vl:8b"  # tried in order if primary stalls

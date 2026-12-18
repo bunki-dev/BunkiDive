@@ -65,7 +65,7 @@ BunkiDive is built to feel fast even on a local 8B model:
   ~40KiB vs ~206KiB PNG (5.1× smaller upload/vision-encode).
 - **Warm model** — Ollama `keep_alive` plus a warm-up ping when the
   interface loads, so the first step isn't a cold VRAM load.
-- **Prompt diet** — ~172-token system+user prompt, last 5 history
+- **Prompt diet** — ~267-token system+user prompt, last 5 history
   steps, latest frame only, output capped at 220 tokens.
 - **Timing HUD** — every agent bubble carries capture / first-token /
   command-ready / execute / total chips, and the header shows the
@@ -148,6 +148,57 @@ Watch a few dry-runs first — you'll see exactly what it *would* click. When it
 
 Preset tasks (SEEK saved jobs, GitHub profile, roomsense repo, LinkedIn, Coles careers) live in `presets.toml` — edit them into your own.
 
+## All models, browser use, program use
+
+**Any vision model.** The planner is model-agnostic with per-model
+profiles (frame size, coordinate dialect, prompt style, token cap,
+thinking on/off): local Ollama `qwen3-vl:4b/8b/32b`,
+`llama3.2-vision:11b`, `minicpm-v`, `moondream`, or OpenAI /
+Anthropic / Gemini / OpenRouter / any OpenAI-compatible endpoint.
+Models speak different coordinate dialects — 0–1000, 0–1, raw
+pixels, `[x, y]`, JSON — a grounding layer normalises all of them
+to canonical 0–1000 and rejects out-of-range points so the planner
+replans instead of misclicking. Pick from the model list in the
+interface Details drawer or type any model name; `bunkidive doctor`
+probes each configured model (reachable? pulled? vision? latency?)
+with a plain-English verdict.
+
+**Fallback chain.** Set e.g.
+`fallback_chain = "openai:gpt-5-mini, local:qwen3-vl:8b"` (or the
+interface field, or `--fallback`). If the primary model stalls,
+errors, or replies outside the grammar twice, BunkiDive switches to
+the next model mid-task and narrates it ("That model stalled —
+switching to …"). The timing HUD shows which model acted.
+
+**Three modes, auto-detected per task** (override with the mode
+chips in the interface or `--mode`):
+
+- **👁 Screen** — vision screenshots, works everywhere. The fallback.
+- **🌐 Browser** — DOM-aware via Chrome DevTools Protocol: reads the
+  page's real elements (roles, labels, boxes), so the planner issues
+  semantic commands (`click_text "Apply"`, `fill_label "Email" "…"`,
+  `goto`, `extract_text`, tabs) resolved to exact elements — faster
+  and far more reliable than guessing coordinates. Enable: launch
+  Chrome with `--remote-debugging-port=9222`
+  (e.g. `chrome.exe --remote-debugging-port=9222 --user-data-dir=%TEMP%\bunkidive-chrome`),
+  then BunkiDive finds it at `http://127.0.0.1:9222`. Optional
+  Playwright extra: `pip install 'bunkidive[browser]'`. Password
+  field values are never read into the planner context, and filling
+  a password is blocked outright.
+- **🪟 Program** — native Windows apps via UI Automation
+  (`pip install 'bunkidive[program]'`, Windows only): reads the
+  foreground app's control tree, semantic commands
+  (`click_control "Save"`, `set_text`, `menu "File > Save"`,
+  `focus_window "Excel"`, allowlisted `shortcut "ctrl+s"`).
+  Closing an app always confirms (unsaved work). Canvas/game UIs
+  with empty control trees fall back to vision.
+
+Semantic steps skip the screenshot encode when the DOM/UIA tree is
+unchanged. Ambiguous labels ("Delete" ×2) make BunkiDive ask which
+one instead of guessing. The safety gate is identical in every
+mode: fill personal details = confirm, submit/send/apply = confirm,
+passwords/payment/shell = blocked, no override.
+
 ## Evals
 
 The deterministic core is scored offline — no screen, no model, no network (`bunkidive evals`):
@@ -162,10 +213,14 @@ The deterministic core is scored offline — no screen, no model, no network (`b
 | Streaming dispatch | 2/2 | time-to-first-command 121ms streaming vs ~260ms batch (fake planner, 20ms/chunk); split-line parsing |
 | Instant commands | 11/11 | zero-model-call matches; anything needing eyes falls through |
 | Frame encoding | 1/1 | JPEG 1024px q72 ~40KiB vs PNG ~206KiB on a screenshot-ish frame |
-| Prompt size | 1/1 | system+user ~172 tokens, history capped, latest frame only |
-| **Total** | **87/87** | original deterministic suites 72/72 + latency suite 15/15 |
+| Prompt size | 1/1 | system+user ~267 tokens, history capped, latest frame only |
+| Grounding + model profiles | 15/15 | 0–1000 / 0–1 / pixels / JSON dialects; out-of-range rejected for replan |
+| Semantic resolution + modes | 12/12 | exact/fuzzy/ambiguous/none; password values never in planner context |
+| Semantic safety gate | 14/14 | browser/program verbs incl. adversarial password/card/OTP fills |
+| Model fallback chain | 3/3 | error + grammar-gibberish both switch models, task completes |
+| **Total** | **131/131** | deterministic 72/72 + latency 15/15 + capability 44/44 |
 
-49 unit tests pass (narration templates, web-interface conversation/confirm/guide/stop against the real server in demo mode, streaming parser split-chunks, provider request shaping with mocked HTTP for Ollama/OpenAI/Anthropic, API-key redaction in state/audit, instant-command safety routing) (`python -m unittest discover -s tests`, or pytest). These numbers say the guardrails do what they're told. They say **nothing** about how well an 8B local vision model reads real screens — that needs hardware-in-the-loop testing on the target PC, which is the next milestone: labelled tasks, success rate, steps-to-complete, misclick rate, published here whether flattering or not.
+69 unit tests pass (narration templates, web-interface conversation/confirm/guide/stop against the real server in demo mode, streaming parser split-chunks, provider request shaping with mocked HTTP for Ollama/OpenAI/Anthropic, API-key redaction in state/audit, instant-command safety routing) (`python -m unittest discover -s tests`, or pytest). These numbers say the guardrails do what they're told. They say **nothing** about how well an 8B local vision model reads real screens — that needs hardware-in-the-loop testing on the target PC, which is the next milestone: labelled tasks, success rate, steps-to-complete, misclick rate, published here whether flattering or not.
 
 ## Honest limitations
 
@@ -180,7 +235,6 @@ The deterministic core is scored offline — no screen, no model, no network (`b
 - Hardware-in-the-loop eval suite with published success/misclick rates
 - Streaming voice (talk while it acts, interrupt mid-task)
 - MCP server so coding agents can drive the desktop through the same gate
-- Accessibility-tree grounding (UI Automation) alongside vision
 - Signed Windows installer
 
 ## Credits

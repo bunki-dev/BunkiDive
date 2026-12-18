@@ -66,6 +66,16 @@ class Config:
     voice_enabled: bool = False
     whisper_model: str = "small.en"
 
+    # Modes: auto (detect per task) | screen (vision) | browser (DOM
+    # via Chrome DevTools Protocol) | program (Windows UI Automation).
+    mode: str = "auto"
+    browser_cdp_url: str = "http://127.0.0.1:9222"
+    program_enabled: bool = True
+    # Model fallback chain, e.g. "openai:gpt-5-mini, local:qwen3-vl:8b"
+    # — tried in order when the primary stalls/errors/speaks nonsense.
+    fallback_chain: str = ""
+    semantic_cap: int = 40          # max DOM/UIA elements sent to planner
+
     extra: dict = field(default_factory=dict)
 
 

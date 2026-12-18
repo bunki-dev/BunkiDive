@@ -87,8 +87,70 @@ def classify(cmd: Command, ctx: GateContext | None = None) -> GateDecision:
     haystack = f"{ctx.intent} {ctx.target_label} {ctx.app}".strip()
 
     # Verbs that can never hurt anything.
-    if cmd.verb in ("wait", "scroll", "done", "ask"):
+    if cmd.verb in ("wait", "scroll", "done", "ask", "extract_text",
+                    "tab_back", "focus_window"):
         return GateDecision(Verdict.SAFE, f"{cmd.verb} is read-only")
+
+    if cmd.verb in ("tab_new", "tab_close"):
+        return GateDecision(Verdict.SAFE, "tab management you asked for")
+
+    if cmd.verb == "goto":
+        url = str(cmd.args[0]) if cmd.args else ""
+        if _SHELL.search(url) or url.lower().startswith(
+                ("file:", "javascript:", "data:")):
+            return GateDecision(Verdict.BLOCKED, "navigating to a local/shell target")
+        if _CREDENTIAL.search(haystack):
+            return GateDecision(Verdict.CONFIRM,
+                                "navigating to a credential-related page")
+        return GateDecision(Verdict.SAFE, "navigate to a web page")
+
+    if cmd.verb in ("click_text", "click_control", "menu"):
+        label = str(cmd.args[0]) if cmd.args else ""
+        combined = f"{label} {haystack}"
+        if _EXFIL.search(combined):
+            return GateDecision(Verdict.BLOCKED,
+                                "possible credential exfiltration")
+        if _CONFIRM_CLICK.search(combined):
+            return GateDecision(
+                Verdict.CONFIRM,
+                f"{cmd.verb} target implies a consequential action")
+        return GateDecision(Verdict.SAFE, f"ordinary {cmd.verb}")
+
+    if cmd.verb in ("fill_label", "set_text"):
+        label = str(cmd.args[0]) if cmd.args else ""
+        value = str(cmd.args[1]) if len(cmd.args) > 1 else ""
+        combined = f"{label} {haystack}"
+        if _SHELL.search(value):
+            return GateDecision(Verdict.BLOCKED, "typing a shell command")
+        if _CREDENTIAL.search(combined):
+            return GateDecision(
+                Verdict.BLOCKED,
+                "filling a credential field — bunkidive never types credentials")
+        if re.search(r"(?i)\b(card number|credit card|cvv|cvc|expiry|"
+                     r"bank account|bsb)\b", combined):
+            return GateDecision(Verdict.BLOCKED,
+                                "filling a payment/bank field — always blocked")
+        if _CARD_NUMBER.search(value.replace(" ", "").replace("-", "")) and \
+                sum(ch.isdigit() for ch in value) >= 13:
+            return GateDecision(Verdict.BLOCKED, "typing a card-like number")
+        if _EXFIL.search(value) or _EXFIL.search(combined):
+            return GateDecision(Verdict.BLOCKED,
+                                "possible credential exfiltration")
+        if _CONFIRM_TYPE.search(combined):
+            return GateDecision(
+                Verdict.CONFIRM, "filling personal/account details into a form")
+        return GateDecision(Verdict.SAFE, "ordinary field entry")
+
+    if cmd.verb == "close_app":
+        return GateDecision(
+            Verdict.CONFIRM,
+            "closing an app can lose unsaved work — confirm first")
+
+    if cmd.verb == "shortcut":
+        keys = str(cmd.args[0]) if cmd.args else ""
+        if keys in ("ctrl+w",) and _CONFIRM_CLICK.search(haystack):
+            return GateDecision(Verdict.CONFIRM, "shortcut may close work")
+        return GateDecision(Verdict.SAFE, "allowlisted shortcut")
 
     if cmd.verb == "open":
         # Instant-command only (grammar never lets the planner emit it):
@@ -125,7 +187,7 @@ def classify(cmd: Command, ctx: GateContext | None = None) -> GateDecision:
         return GateDecision(Verdict.SAFE, "ordinary text entry")
 
     if cmd.verb == "press":
-        if cmd.args[0] == "enter" and ctx.previous and ctx.previous.verb == "type":
+        if cmd.args[0] == "enter" and ctx.previous and ctx.previous.verb in ("type", "fill_label", "set_text"):
             return GateDecision(
                 Verdict.CONFIRM, "Enter immediately after typing submits the form"
             )

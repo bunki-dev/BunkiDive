@@ -33,7 +33,7 @@ from .audit import AuditLog
 from .capture import Frame, downscale_png
 from .config import Config
 from .config import effective_frame_edge, effective_model
-from .executor import DryRunExecutor
+from .executor import DryRunExecutor, ModeExecutor
 from .planner import FakePlanner, make_planner, parse_reply
 from .providers import (PROVIDERS, get_provider, is_api, mask_key,
                         privacy_warning, resolve_api_key, save_api_key)
@@ -41,6 +41,15 @@ from .presets import load_presets
 from .webpage import PAGE
 
 SPEEDS = {"calm": 1.2, "normal": 0.35, "fast": 0.05}
+MODES = ("auto", "screen", "browser", "program")
+
+
+def _model_matrix() -> list[dict]:
+    try:
+        from .models import matrix_for_ui
+        return matrix_for_ui()
+    except Exception:  # noqa: BLE001 - UI must still load
+        return []
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")
 MAX_TASK_LEN = 2000
 MAX_FEED = 200
@@ -218,6 +227,11 @@ class WebApp:
                 "feed": list(self.feed),
                 "conversation": list(self.conversation),
                 "guide": bool(getattr(self.cfg, "guide_mode", False)),
+                "mode": getattr(self.cfg, "mode", "auto"),
+                "active_mode": getattr(self.agent, "mode", "screen")
+                if self.agent else "screen",
+                "fallback_chain": getattr(self.cfg, "fallback_chain", ""),
+                "models": _model_matrix(),
                 "agent_state": self._agent_state_locked(),
                 "pending": (dict(self.pending) if self.pending else None),
                 "presets": self.presets,
@@ -278,6 +292,8 @@ class WebApp:
                 "target": event.get("target"), "guide": event.get("guide"),
                 "instant": event.get("instant", False),
                 "provider": event.get("provider", ""),
+                "model": event.get("model", ""),
+                "mode": event.get("mode", ""),
                 "timing": event.get("timing", {}),
             }
             if event.get("timing", {}).get("total_ms") is not None and \
@@ -322,6 +338,22 @@ class WebApp:
         speed = str(data.get("speed", self.speed))
         if speed not in SPEEDS:
             return 400, {"error": "Speed must be calm, normal or fast."}
+        mode = str(data.get("mode", getattr(self.cfg, "mode", "auto")))
+        if mode not in MODES:
+            return 400, {"error": "Mode must be auto, screen, browser "
+                                  "or program."}
+        fallback = str(data.get(
+            "fallback_chain",
+            getattr(self.cfg, "fallback_chain", ""))).strip()
+        if len(fallback) > 300:
+            return 400, {"error": "Fallback chain is too long."}
+        if fallback:
+            try:
+                from .models import parse_fallback_chain
+                for pid, _m in parse_fallback_chain(fallback):
+                    get_provider(pid)
+            except ValueError as exc:
+                return 400, {"error": f"Fallback chain: {exc}"}
         provider_id = str(data.get("provider", self.cfg.provider)).strip()
         try:
             provider = get_provider(provider_id)
@@ -348,6 +380,8 @@ class WebApp:
                 if api_key and not self.demo:
                     # Stored only on this PC; never echoed back.
                     save_api_key(provider.id, api_key)
+            self.cfg.mode = mode
+            self.cfg.fallback_chain = fallback
             self.cfg.dry_run = bool(data.get("dry_run", self.cfg.dry_run))
             if "guide" in data:
                 self.cfg.guide_mode = bool(data["guide"])
@@ -380,15 +414,59 @@ class WebApp:
                          daemon=True).start()
         return 202, {"ok": True}
 
+    def _backends(self):
+        """Browser/program backends, or (None, None) when unavailable.
+        Demo mode uses mocks so mode switching is tryable anywhere."""
+        if self.demo:
+            from .browser import MockBrowserBackend
+            from .program import MockProgramBackend
+            from .semantic import Element
+            browser = MockBrowserBackend([
+                Element("b1", "browser", "link", "Saved jobs", "",
+                        (80, 180, 260, 220), {"tag": "a"}),
+                Element("b2", "browser", "button", "Apply", "",
+                        (700, 560, 880, 620), {"tag": "button"}),
+                Element("b3", "browser", "textbox", "Email", "",
+                        (300, 300, 700, 350),
+                        {"tag": "input", "type": "email"}),
+                Element("b4", "browser", "textbox", "Password", "",
+                        (300, 380, 700, 430),
+                        {"tag": "input", "type": "password"}),
+            ], page_text="SEEK saved jobs — AI Engineer roles in Melbourne.")
+            program = MockProgramBackend({"Excel": [
+                Element("p1", "program", "button", "Save", "",
+                        (60, 60, 140, 100), {"window": "Excel"}),
+                Element("p2", "program", "textbox", "Name Box", "",
+                        (60, 140, 240, 180), {"window": "Excel"}),
+            ]})
+            return browser, program
+        browser = program = None
+        try:
+            from .browser import make_browser_backend
+            browser = make_browser_backend(self.cfg.browser_cdp_url)
+        except Exception:  # noqa: BLE001 - vision fallback
+            browser = None
+        if getattr(self.cfg, "program_enabled", True):
+            try:
+                from .program import make_program_backend
+                program = make_program_backend()
+            except Exception:  # noqa: BLE001
+                program = None
+        return browser, program
+
     def _build_agent(self) -> Agent:
         if self.demo:
             self.cfg.dry_run = True
             delay = (self.demo_delay if self.demo_delay is not None
                      else max(0.3, self.cfg.step_pause_s + 0.3))
+            browser, program = self._backends()
             return Agent(self.cfg, DemoPlanner(delay), DemoCapture(),
-                         DryRunExecutor(), audit=self._demo_audit,
+                         ModeExecutor(DryRunExecutor(), browser, program,
+                                      dry_run=True),
+                         audit=self._demo_audit,
                          confirm=self._confirm, status=self._on_status,
-                         on_command=self._on_command, on_frame=self._on_frame)
+                         on_command=self._on_command, on_frame=self._on_frame,
+                         browser=browser, program=program)
         planner = make_planner(self.cfg)
         ok, detail = planner.health()
         self._health = (ok, detail)
@@ -401,12 +479,17 @@ class WebApp:
                                 effective_frame_edge(self.cfg),
                                 jpeg_quality=self.cfg.jpeg_quality)
         # Guide mode only points/draws and narrates — never clicks.
-        executor = (DryRunExecutor()
-                    if (self.cfg.dry_run or self.cfg.guide_mode)
-                    else PyAutoGuiExecutor())
+        base = (DryRunExecutor()
+                if (self.cfg.dry_run or self.cfg.guide_mode)
+                else PyAutoGuiExecutor())
+        browser, program = self._backends()
+        executor = ModeExecutor(
+            base, browser, program,
+            dry_run=bool(self.cfg.dry_run or self.cfg.guide_mode))
         return Agent(self.cfg, planner, capture, executor,
                      confirm=self._confirm, status=self._on_status,
-                     on_command=self._on_command, on_frame=self._on_frame)
+                     on_command=self._on_command, on_frame=self._on_frame,
+                     browser=browser, program=program)
 
     def _run_task(self, task: str) -> None:
         try:

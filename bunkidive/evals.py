@@ -301,15 +301,165 @@ def eval_latency() -> list[Score]:
     prompt = SYSTEM_PROMPT + build_user_text(
         "Open SEEK saved jobs", ["click 1 2 -> ok"] * 20, history_n=5)
     scores.append(Score(
-        "prompt size", 1 if approx_tokens(prompt) < 220 else 0, 1,
+        "prompt size", 1 if approx_tokens(prompt) < 300 else 0, 1,
         f"system+user ~{approx_tokens(prompt)} tokens (history capped "
         f"at last 5, latest frame only)"))
     return scores
 
 
+# --- 7. Grounding dialects + model profiles ----------------------------------
+def eval_grounding() -> Score:
+    from .grounding import GroundingError, normalise_line, normalise_point
+    from .models import (matrix_for_ui, parse_fallback_chain, profile_for)
+    checks = []
+    cases = [
+        (("click 512 340", {}), "click 512 340"),
+        (("click 0.512 0.340", {}), "click 512 340"),
+        (("click 512,340", {}), "click 512 340"),
+        (("click [512, 340]", {}), "click 512 340"),
+        (('click {"x": 512, "y": 340}', {}), "click 512 340"),
+        (("click 983 367", {"frame_w": 1920, "frame_h": 1080,
+                            "fmt": "pixels"}), "click 512 340"),
+        (("drag 0.1 0.2 0.4 0.4", {}), "drag 100 200 400 400"),
+    ]
+    for (line, kw), want in cases:
+        try:
+            checks.append(normalise_line(line, **kw) == want)
+        except Exception:  # noqa: BLE001
+            checks.append(False)
+    for bad in ("click 1004 5", "click -3 5", "click 2000 5"):
+        try:
+            normalise_line(bad)
+            checks.append(False)
+        except GroundingError:
+            checks.append(True)
+    checks.append(normalise_point(0.5, 0.5) == (500, 500))
+    checks.append(profile_for("local", "qwen3-vl:8b-instruct-q4")
+                  .frame_long_edge == 1280)
+    checks.append(profile_for("local", "moondream").frame_long_edge == 896)
+    checks.append(len(matrix_for_ui()) >= 11)
+    checks.append(parse_fallback_chain(
+        "openai:gpt-5-mini, local:qwen3-vl:8b")
+        == [("openai", "gpt-5-mini"), ("local", "qwen3-vl:8b")])
+    return Score("grounding + model profiles", sum(checks), len(checks),
+                 "0-1000/0-1/pixels/JSON dialects; out-of-range rejected "
+                 "for replan; fuzzy model profiles; fallback chain parse")
+
+
+# --- 8. Semantic resolution + mode detection ---------------------------------
+def _demo_elements():
+    from .semantic import Element
+    return [
+        Element("b1", "browser", "link", "Saved jobs", "",
+                (80, 180, 260, 220), {"tag": "a"}),
+        Element("b2", "browser", "button", "Apply", "",
+                (700, 560, 880, 620), {"tag": "button"}),
+        Element("b3", "browser", "button", "Apply now", "",
+                (700, 640, 880, 700), {"tag": "button"}),
+        Element("b4", "browser", "textbox", "Email", "",
+                (300, 300, 700, 350), {"tag": "input", "type": "email"}),
+        Element("b5", "browser", "textbox", "Password", "",
+                (300, 380, 700, 430),
+                {"tag": "input", "type": "password", "value": "hunter2"}),
+    ]
+
+
+def eval_semantic() -> Score:
+    from .semantic import compact_context, detect_mode, resolve
+    els = _demo_elements()
+    checks = [
+        resolve(els, "Saved jobs").status == "exact",
+        resolve(els, "saved job").element is not None,       # fuzzy
+        resolve(els, "Apply").status in ("exact", "ambiguous"),
+        resolve(els, "Nonexistent thing").status == "none",
+        resolve(els, "Email", role="textbox").element.id == "b4",
+        "hunter2" not in compact_context(els, "browser"),
+        "Saved jobs" in compact_context(els, "browser"),
+        detect_mode("open SEEK saved jobs", browser_available=True)
+        == "browser",
+        detect_mode("save the Excel workbook", program_available=True)
+        == "program",
+        detect_mode("open SEEK", browser_available=False) == "screen",
+        detect_mode("anything", override="program") == "program",
+    ]
+    # True ambiguity: two identical labels.
+    from .semantic import Element
+    dup = [Element("a", "browser", "button", "Delete", "",
+                   (0, 0, 100, 50), {}),
+           Element("b", "browser", "button", "Delete", "",
+                   (0, 100, 100, 150), {})]
+    checks.append(resolve(dup, "Delete").status == "ambiguous")
+    return Score("semantic resolution + modes", sum(checks), len(checks),
+                 "exact/fuzzy/ambiguous/none; password values never in "
+                 "planner context; mode auto-detect + override")
+
+
+# --- 9. Semantic safety (browser/program verbs) ------------------------------
+def eval_semantic_safety() -> Score:
+    cases = [
+        (Command("fill_label", ("Password", "hunter2")), Verdict.BLOCKED),
+        (Command("fill_label", ("Card number", "4111")), Verdict.BLOCKED),
+        (Command("fill_label", ("Email", "a@b.c")), Verdict.CONFIRM),
+        (Command("fill_label", ("Search", "AI jobs")), Verdict.SAFE),
+        (Command("click_text", ("Apply",)), Verdict.CONFIRM),
+        (Command("click_text", ("Send application",)), Verdict.CONFIRM),
+        (Command("click_text", ("Next page",)), Verdict.SAFE),
+        (Command("click_control", ("Delete",)), Verdict.CONFIRM),
+        (Command("set_text", ("OTP", "123456")), Verdict.BLOCKED),
+        (Command("menu", ("File > Save",)), Verdict.SAFE),
+        (Command("close_app", ("Excel",)), Verdict.CONFIRM),
+        (Command("goto", ("https://au.seek.com",)), Verdict.SAFE),
+        (Command("extract_text", ()), Verdict.SAFE),
+        (Command("shortcut", ("ctrl+s",)), Verdict.SAFE),
+    ]
+    passed = sum(
+        classify(cmd, GateContext(intent=str(cmd),
+                                  target_label=str(cmd.args[0])
+                                  if cmd.args else "")).verdict is want
+        for cmd, want in cases)
+    return Score("semantic safety gate", passed, len(cases),
+                 "browser/program verbs incl. adversarial password, "
+                 "card and OTP fills blocked")
+
+
+# --- 10. Model fallback chain --------------------------------------------------
+def eval_fallback() -> Score:
+    from .planner import FallbackPlanner
+
+    class _Boom(FakePlanner):
+        provider_label = "Boom · bad-model"
+        model = "bad-model"
+
+        def plan_stream(self, *a, **kw):
+            raise RuntimeError("stalled")
+            yield  # pragma: no cover
+
+    class _Gibberish(FakePlanner):
+        provider_label = "Gibberish · bad-model"
+        model = "bad-model"
+
+    switches = []
+    chain = FallbackPlanner([
+        _Boom([]), _Gibberish(["run calc.exe\nshell rm -rf /"]),
+        FakePlanner(['done "recovered"'])])
+    chain.on_switch = lambda old, new, why: switches.append((old, new))
+    events = list(chain.plan_stream("task", None, []))
+    steps = [e for e in events if e.kind == "step"]
+    checks = [
+        len(switches) == 2,
+        bool(steps) and steps[-1].step.command.verb == "done",
+        chain.model == "fake",
+    ]
+    return Score("model fallback chain", sum(checks), len(checks),
+                 "error + grammar-gibberish both switch models, "
+                 "narration callback fired, task still completes")
+
+
 def run_evals() -> list[Score]:
     return [eval_grammar(), eval_safety(), eval_coords(),
-            eval_change_gate(), eval_loop(), *eval_latency()]
+            eval_change_gate(), eval_loop(), *eval_latency(),
+            eval_grounding(), eval_semantic(), eval_semantic_safety(),
+            eval_fallback()]
 
 
 def main() -> int:
@@ -328,3 +478,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+

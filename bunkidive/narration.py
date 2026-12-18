@@ -46,6 +46,16 @@ def confirm_question(cmd: Command, intent: str, reason: str) -> str:
         what = f"type into {target}" if target else "type that in"
     elif cmd.verb == "open":
         what = f"open {target}" if target else "open that"
+    elif cmd.verb in ("click_text", "click_control"):
+        what = f'click "{cmd.args[0]}"'
+    elif cmd.verb in ("fill_label", "set_text"):
+        what = f'fill in the {cmd.args[0]} field'
+    elif cmd.verb == "close_app":
+        what = f"close {cmd.args[0]} (unsaved work could be lost)"
+    elif cmd.verb == "menu":
+        what = f'open the {cmd.args[0]} menu'
+    elif cmd.verb == "goto":
+        what = f"go to {cmd.args[0]}"
     elif cmd.verb == "press":
         what = f"press {cmd.args[0]}"
     else:
@@ -120,6 +130,33 @@ def narrate(cmd: Command | None, intent: str = "", verdict: str = "safe",
         if guide:
             return f"I would open {what} — guide mode, so I'm not opening it."
         return f"Opening {what}…"
+    if cmd.verb in ("click_text", "click_control"):
+        if guide:
+            return f'Pointing at "{cmd.args[0]}" — guide mode, so I\'m not clicking.'
+        return f'Clicking "{cmd.args[0]}"…'
+    if cmd.verb in ("fill_label", "set_text"):
+        shown = _short(cmd.args[1], 40)
+        if guide:
+            return f'I would fill {cmd.args[0]} with "{shown}" — guide mode.'
+        return f'Filling {cmd.args[0]} with "{shown}"…'
+    if cmd.verb == "goto":
+        return f"Going to {cmd.args[0]}…"
+    if cmd.verb == "extract_text":
+        return "Reading the page text…"
+    if cmd.verb == "tab_new":
+        return "Opening a new tab…"
+    if cmd.verb == "tab_close":
+        return "Closing this tab…"
+    if cmd.verb == "tab_back":
+        return "Going back…"
+    if cmd.verb == "menu":
+        return f"Opening the {cmd.args[0]} menu…"
+    if cmd.verb == "focus_window":
+        return f"Bringing {cmd.args[0]} to the front…"
+    if cmd.verb == "close_app":
+        return f"Closing {cmd.args[0]}…"
+    if cmd.verb == "shortcut":
+        return f"Pressing {cmd.args[0]}…"
     if cmd.verb == "scroll":
         direction = "down" if cmd.args[0] > 0 else "up"
         return f"Scrolling {direction} to see more…"

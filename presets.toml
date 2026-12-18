@@ -5,3 +5,6 @@
 "roomsense repo" = "Open the browser and go to github.com/bunki-dev/roomsense, then summarise the README's eval scorecard."
 "LinkedIn" = "Open the browser and go to linkedin.com/in/bhanuka-samarakkody, then tell me if there are any new messages or notifications. Do not send or reply to anything."
 "Coles careers" = "Open the browser, go to careers.colesgroup.com.au and search for AI engineer roles in Melbourne. Do not apply to anything."
+"Excel" = "Open Excel and tell me which workbook is in front. Do not edit, save or close anything without asking me."
+"File Explorer" = "Open File Explorer and tell me which folder is showing. Do not move or delete anything."
+"Windows Settings" = "Open Windows Settings and tell me which page is showing. Do not change any setting."

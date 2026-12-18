@@ -286,6 +286,19 @@ PAGE = r"""<!DOCTYPE html>
   .bd .cap .who { font-size:.72rem; letter-spacing:.13em; text-transform:uppercase;
                   opacity:.75; display:block; font-weight:800; }
   .bd .caption-note { color:var(--muted); font-size:.84rem; margin-top:9px; line-height:1.55; }
+  .bd .modes { display:flex; gap:6px; flex-wrap:wrap; align-items:center;
+    margin:10px 0 2px; }
+  .bd .modes .lbl { font-size:13px; color:var(--muted); font-weight:700;
+    margin-right:2px; }
+  .bd .mode-btn { border:1px solid var(--line); background:rgba(255,255,255,.04);
+    color:var(--text); border-radius:999px; padding:7px 14px; font-size:14px;
+    font-weight:700; cursor:pointer; }
+  .bd .mode-btn.on { background:linear-gradient(135deg,#2563eb,#7c3aed);
+    border-color:transparent; color:#fff; }
+  .bd .el-highlight { position:absolute; border:2.5px solid #f59e0b;
+    border-radius:8px; box-shadow:0 0 0 4px rgba(245,158,11,.25);
+    pointer-events:none; opacity:0; transition:all .5s ease; z-index:3; }
+  .bd .el-highlight.show { opacity:1; }
   /* ---- details drawer ---- */
   .bd details.card { padding:0; overflow:hidden; }
   .bd details summary { cursor:pointer; padding:16px 18px; font-weight:750;
@@ -364,6 +377,7 @@ PAGE = r"""<!DOCTYPE html>
       <span class="chip">Model <b id="chip-model">qwen3-vl:8b</b></span>
       <span class="chip latency" id="chip-latency" title="Last step: capture + first token + command ready + execute">⚡ — ms</span>
       <span class="chip"><span class="dot" id="dot-mode"></span><b id="chip-mode">Dry-run</b></span>
+      <span class="chip" id="chip-kind" title="How BunkiDive sees: screen vision, browser DOM, or program controls">👁 Screen</span>
       <button class="stop" id="stop">■ STOP</button>
       <span class="esc-hint">or Esc ×2</span>
     </div>
@@ -391,6 +405,14 @@ PAGE = r"""<!DOCTYPE html>
               </div>
             </div>
           </div>
+          <div class="modes" role="group" aria-label="Mode">
+            <span class="lbl">Mode</span>
+            <button class="mode-btn on" data-mode="auto">✦ Auto</button>
+            <button class="mode-btn" data-mode="screen">👁 Screen</button>
+            <button class="mode-btn" data-mode="browser">🌐 Browser</button>
+            <button class="mode-btn" data-mode="program">🪟 Program</button>
+            <span class="sub" id="mode-note">auto-detects per task; vision is the fallback</span>
+          </div>
           <div class="toggles">
             <label class="tog"><span class="switch"><input type="checkbox" id="guide">
               <span class="track"></span></span>
@@ -416,6 +438,7 @@ PAGE = r"""<!DOCTYPE html>
             BunkiDive works — watch the companion fly to each target.<br>
             Frames are served from memory, never stored.</div>
           <div class="target-ring" id="target-ring"></div>
+          <div class="el-highlight" id="el-highlight"></div>
           <div class="companion" id="companion" style="left:12%;top:26%" hidden>
             <span class="canopy"></span><span class="body"></span>
           </div>
@@ -451,8 +474,21 @@ PAGE = r"""<!DOCTYPE html>
             <label class="f" for="api-base">Base URL (custom provider only)</label>
             <input type="text" id="api-base" placeholder="https://your-endpoint/v1" spellcheck="false">
           </div>
-          <label class="f" for="model">Planner model</label>
-          <input type="text" id="model" value="qwen3-vl:8b" spellcheck="false">
+          <label class="f" for="model">Planner model (any vision model — pick or type)</label>
+          <input type="text" id="model" value="qwen3-vl:8b" spellcheck="false" list="model-list">
+          <datalist id="model-list">
+            <option value="qwen3-vl:8b">Local · best on 12GB VRAM</option>
+            <option value="qwen3-vl:4b">Local · faster, lighter</option>
+            <option value="qwen3-vl:32b">Local · biggest, slower</option>
+            <option value="llama3.2-vision:11b">Local · Llama vision</option>
+            <option value="minicpm-v">Local · small + quick</option>
+            <option value="moondream">Local · tiny</option>
+            <option value="gpt-5-mini">OpenAI API</option>
+            <option value="claude-sonnet-4-5">Anthropic API</option>
+            <option value="gemini-2.5-flash">Gemini API</option>
+          </datalist>
+          <label class="f" for="fallback">Fallback chain if a model stalls (optional)</label>
+          <input type="text" id="fallback" placeholder="openai:gpt-5-mini, local:qwen3-vl:8b" spellcheck="false">
           <label class="f" for="speed">Pace between actions</label>
           <select id="speed">
             <option value="calm">Calm — watch every step</option>
@@ -479,6 +515,7 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g,
   c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 let lastFrameTs = 0, pendingId = null, confirmDeadline = 0;
+let currentMode = "auto";
 let listening = false, interimText = "", lastSpokenKey = "";
 let lastTargetKey = "", convoSignature = "";
 
@@ -491,7 +528,8 @@ async function post(path, body) {
 function settingsBody() {
   const body = {dry_run:$("dry").checked, guide:$("guide").checked,
           model:$("model").value.trim(), speed:$("speed").value,
-          provider:$("provider").value,
+          provider:$("provider").value, mode:currentMode,
+          fallback_chain:$("fallback").value.trim(),
           api_base_url:$("api-base").value.trim()};
   const key = $("api-key").value.trim();
   if (key) body.api_key = key;
@@ -555,6 +593,8 @@ function bubbleHTML(m) {
   const sub = (m.verdict || m.command)
     ? `<div class="sub">${m.verdict ? badge(m.verdict) : ""}
          ${m.instant ? '<span class="badge b-instant">⚡ INSTANT</span>' : ""}
+         ${m.mode ? `<span class="badge">${esc(m.mode)}</span>` : ""}
+         ${m.model ? `<span class="badge">${esc(m.model)}</span>` : ""}
          ${m.command ? `<span class="raw">${esc(m.command)}</span>` : ""}
          ${timingChips(m)}</div>`
     : "";
@@ -626,6 +666,14 @@ function moveCompanion(target, ripple) {
   const y = Math.min(94, Math.max(5, target.y / 10));
   ring.style.left = x + "%"; ring.style.top = y + "%";
   ring.classList.add("show");
+  const hl = $("el-highlight");
+  if (target.rect) {
+    hl.style.left = (target.rect[0] / 10) + "%";
+    hl.style.top = (target.rect[1] / 10) + "%";
+    hl.style.width = ((target.rect[2] - target.rect[0]) / 10) + "%";
+    hl.style.height = ((target.rect[3] - target.rect[1]) / 10) + "%";
+    hl.classList.add("show");
+  } else hl.classList.remove("show");
   comp.style.left = x + "%"; comp.style.top = y + "%";
   if (ripple) {
     setTimeout(() => {
@@ -693,6 +741,12 @@ function render(state) {
   if (document.activeElement !== $("dry")) $("dry").checked = !!state.dry_run;
   if (document.activeElement !== $("guide")) $("guide").checked = !!state.guide;
   if (document.activeElement !== $("speed")) $("speed").value = state.speed || "normal";
+  if (state.mode && state.mode !== currentMode) setMode(state.mode, false);
+  const kindLabel = {screen:"👁 Screen", browser:"🌐 Browser DOM",
+                     program:"🪟 Program controls"}[state.active_mode || "screen"];
+  $("chip-kind").textContent = kindLabel || "👁 Screen";
+  if (document.activeElement !== $("fallback"))
+    $("fallback").value = state.fallback_chain || "";
   $("run").disabled = !!state.running;
   $("run").textContent = state.running ? "Working…" : "Send";
   $("status").textContent = state.status || "Idle.";
@@ -765,7 +819,21 @@ $("stop").onclick = async () => {
   if (window.speechSynthesis) speechSynthesis.cancel();
   await post("/api/stop", {}); poll();
 };
-for (const id of ["model", "speed", "dry", "guide", "api-key", "api-base"]) {
+function setMode(mode, save) {
+  currentMode = mode;
+  document.querySelectorAll(".mode-btn").forEach(b =>
+    b.classList.toggle("on", b.dataset.mode === mode));
+  $("mode-note").textContent = {
+    auto:"auto-detects per task; vision is the fallback",
+    screen:"vision only — reads screenshots",
+    browser:"reads the page DOM — faster, exact elements (Chrome --remote-debugging-port=9222)",
+    program:"reads Windows app controls — Excel, Word, Explorer…"}[mode] || "";
+  if (save) post("/api/settings", settingsBody()).then(poll);
+}
+document.querySelectorAll(".mode-btn").forEach(b => {
+  b.onclick = () => setMode(b.dataset.mode, true);
+});
+for (const id of ["model", "speed", "dry", "guide", "api-key", "api-base", "fallback"]) {
   $(id).addEventListener("change", async () => {
     await post("/api/settings", settingsBody());
     $("api-key").value = "";   // never keep a typed key sitting in the page
@@ -912,6 +980,25 @@ const PV_SCRIPT = [
    question:"Can I click the Send application button?",
    say:"I need your OK first. Can I click the Send application button?",
    target:{x:640,y:700}},
+  {cmd:'click_text "Saved jobs"', intent:"open saved jobs via page DOM",
+   verdict:"safe", reason:"ordinary click_text", mode:"browser",
+   model:"qwen3-vl:8b",
+   outcome:'[dry-run] click "Saved jobs" at (170, 200)',
+   say:'Browser mode — clicking "Saved jobs" straight from the page structure, no guessing coordinates…',
+   target:{x:170,y:200,rect:[80,180,260,220]},
+   timing:{capture_ms:4, first_token_ms:210, command_ready_ms:330, execute_ms:18, total_ms:352}},
+  {cmd:"", intent:"model fallback", verdict:"ask", reason:"primary stalled",
+   mode:"browser", model:"gpt-5-mini",
+   outcome:"switched model",
+   say:"That model stalled — switching from Local (Ollama) · qwen3-vl:8b to OpenAI · gpt-5-mini and carrying on.",
+   target:{x:500,y:300}},
+  {cmd:'click_control "Save"', intent:"save the workbook in Excel",
+   verdict:"safe", reason:"ordinary click_control", mode:"program",
+   model:"gpt-5-mini",
+   outcome:'[dry-run] click control "Save" at (100, 80)',
+   say:'Program mode — clicking the real Save control in Excel…',
+   target:{x:100,y:80,rect:[60,60,140,100]},
+   timing:{capture_ms:3, first_token_ms:180, command_ready_ms:290, execute_ms:15, total_ms:308}},
   {cmd:'done "3 new AI engineer roles in your saved jobs; nothing applied to."',
    intent:"", verdict:"done", reason:"task complete",
    outcome:"3 new AI engineer roles in your saved jobs; nothing applied to.",
@@ -932,6 +1019,8 @@ function previewState() {
           latency: lastTimed ? {...lastTimed.timing, instant:!!lastTimed.instant,
                                 provider:PROVIDER_LABELS[pid] || pid} : {},
           dry_run:$("dry").checked, guide:$("guide").checked,
+          mode:currentMode, active_mode:PV.activeMode || "browser",
+          fallback_chain:$("fallback").value || "openai:gpt-5-mini, local:qwen3-vl:8b",
           speed:"normal", running:PV.running, status:PV.status,
           agent_state:PV.pending ? "waiting" : (PV.running ? "thinking" : "idle"),
           conversation:PV.convo, feed:PV.feed, pending:PV.pending,
@@ -956,8 +1045,10 @@ function pvNext() {
   const guide = $("guide").checked;
   const say = guide && s.verdict === "safe" && s.cmd.startsWith("click")
     ? "Pointing there — guide mode, so I'm not clicking." : s.say;
+  if (s.mode) PV.activeMode = s.mode;
   const msg = pvSay("agent", say, {command:s.cmd, intent:s.intent,
     verdict:s.verdict, reason:s.reason, target:s.target, guide,
+    mode:s.mode || "screen", model:s.model || "qwen3-vl:8b",
     timing:s.timing || {},
     state:s.verdict === "confirm" ? "pending"
           : (s.verdict === "blocked" ? "blocked"

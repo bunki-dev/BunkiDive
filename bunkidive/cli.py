@@ -27,6 +27,53 @@ def _doctor(cfg) -> int:
     planner = make_planner(cfg)
     ok, detail = planner.health()
     print(("OK  " if ok else "FAIL") + f" planner: {detail}")
+    # Model matrix + fallback chain probes (plain-English verdicts).
+    from .models import parse_fallback_chain, probe_verdict
+    chain = [(cfg.provider, effective_model(cfg))] + \
+        parse_fallback_chain(getattr(cfg, "fallback_chain", "") or "")
+    seen = set()
+    for pid, model in chain:
+        if (pid, model) in seen:
+            continue
+        seen.add((pid, model))
+        try:
+            from .planner import _make_one
+            probe = _make_one(cfg, pid, model)
+            import time as _t
+            t0 = _t.perf_counter()
+            pok, pdetail = probe.health()
+            latency = round((_t.perf_counter() - t0) * 1000)
+            verdict = probe_verdict(
+                pid, probe.model, reachable=pok,
+                model_present=pok if pid == "local" else None,
+                latency_ms=latency,
+                vision=getattr(probe.profile, "vision", None))
+            print(f"{'OK  ' if verdict['ok'] else 'FAIL'} model "
+                  f"{pid}:{probe.model} — {verdict['verdict']} "
+                  f"({pdetail})")
+        except Exception as exc:  # noqa: BLE001
+            print(f"FAIL model {pid}:{model} — {exc}")
+    # Browser (CDP) + program (UIA) backend checks.
+    try:
+        from .browser import make_browser_backend
+        b = make_browser_backend(cfg.browser_cdp_url)
+        bok, bdetail = b.health()
+        print(("OK  " if bok else "----") + f" browser mode: {bdetail}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"---- browser mode unavailable: {exc}")
+    try:
+        from .program import make_program_backend
+        pr = make_program_backend()
+        if pr is None:
+            print("---- program mode unavailable on this machine "
+                  "(Windows + pip install 'bunkidive[program]')")
+        else:
+            pok, pdetail = pr.health()
+            print(("OK  " if pok else "----") + f" program mode: {pdetail}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"---- program mode unavailable: {exc}")
+    print(f"mode: {cfg.mode} (auto = detect per task; browser/program "
+          f"fall back to screen vision)")
     provider = get_provider(cfg.provider)
     if provider.kind != "ollama":
         print(f"     provider: {provider.label} | model: "
@@ -38,7 +85,9 @@ def _doctor(cfg) -> int:
               "screen never leaves this PC")
     for mod, extra in (("mss", "capture"), ("PIL", "capture"),
                        ("pyautogui", "control"), ("pynput", "control"),
-                       ("faster_whisper", "voice")):
+                       ("faster_whisper", "voice"),
+                       ("playwright", "browser"),
+                       ("pywinauto", "program")):
         try:
             __import__(mod)
             print(f"OK   {mod} installed")
@@ -50,10 +99,13 @@ def _doctor(cfg) -> int:
     return 0 if ok else 1
 
 
-def _run(cfg, task: str, live: bool, guide: bool = False) -> int:
+def _run(cfg, task: str, live: bool, guide: bool = False,
+         mode: str | None = None) -> int:
     from .agent import Agent
     from .capture import ScreenCapture
-    from .executor import DryRunExecutor, PyAutoGuiExecutor
+    from .executor import DryRunExecutor, ModeExecutor, PyAutoGuiExecutor
+    if mode:
+        cfg.mode = mode
 
     cfg.dry_run = not live
     cfg.guide_mode = guide
@@ -69,8 +121,23 @@ def _run(cfg, task: str, live: bool, guide: bool = False) -> int:
     capture = ScreenCapture(cfg.monitor, effective_frame_edge(cfg),
                             jpeg_quality=cfg.jpeg_quality)
     # Guide mode only points and narrates — never clicks or types.
-    executor = (DryRunExecutor() if (cfg.dry_run or cfg.guide_mode)
-                else PyAutoGuiExecutor())
+    base = (DryRunExecutor() if (cfg.dry_run or cfg.guide_mode)
+            else PyAutoGuiExecutor())
+    browser = program = None
+    try:
+        from .browser import make_browser_backend
+        browser = make_browser_backend(cfg.browser_cdp_url)
+    except Exception:  # noqa: BLE001 - vision fallback
+        pass
+    if cfg.program_enabled:
+        try:
+            from .program import make_program_backend
+            program = make_program_backend()
+        except Exception:  # noqa: BLE001
+            pass
+    executor = ModeExecutor(
+        base, browser, program,
+        dry_run=bool(cfg.dry_run or cfg.guide_mode))
 
     def confirm(step, reason):
         print(f"\nCONFIRM: {step.command}\n  intent: {step.intent}\n"
@@ -78,7 +145,8 @@ def _run(cfg, task: str, live: bool, guide: bool = False) -> int:
         return input("Proceed? [y/N] ").strip().lower() == "y"
 
     agent = Agent(cfg, planner, capture, executor, confirm=confirm,
-                  status=lambda m: print(m))
+                  status=lambda m: print(m),
+                  browser=browser, program=program)
     try:
         result = agent.run(task)
     except KeyboardInterrupt:
@@ -120,6 +188,13 @@ def main(argv: list[str] | None = None) -> int:
                        help="local (default) | openai | anthropic | "
                             "gemini | openrouter | custom")
     run_p.add_argument("--model", default=None, help="planner model name")
+    run_p.add_argument("--mode", default=None,
+                       choices=["auto", "screen", "browser", "program"],
+                       help="auto (default) | screen vision | browser DOM "
+                            "| program UI Automation")
+    run_p.add_argument("--fallback", default=None,
+                       help='model fallback chain, e.g. '
+                            '"openai:gpt-5-mini, local:qwen3-vl:8b"')
     sub.add_parser("doctor")
     sub.add_parser("evals")
     sub.add_parser("presets")
@@ -127,6 +202,8 @@ def main(argv: list[str] | None = None) -> int:
     cfg = load_config(args.config)
     if getattr(args, "provider", None):
         cfg.provider = args.provider
+    if getattr(args, "fallback", None):
+        cfg.fallback_chain = args.fallback
     if getattr(args, "model", None):
         if get_provider(cfg.provider).kind == "ollama":
             cfg.model = args.model
@@ -144,7 +221,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "doctor":
         return _doctor(cfg)
     if args.cmd == "run":
-        return _run(cfg, args.task, args.live, guide=args.guide)
+        return _run(cfg, args.task, args.live, guide=args.guide,
+                    mode=args.mode)
     if args.cmd == "evals":
         from .evals import main as evals_main
         return evals_main()

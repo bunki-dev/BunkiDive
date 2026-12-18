@@ -42,6 +42,9 @@ KNOWN_APPS = {
     "notepad": "notepad", "calculator": "calc", "explorer": "explorer",
     "chrome": "chrome", "edge": "msedge", "firefox": "firefox",
     "vs code": "code", "vscode": "code",
+    "excel": "excel", "word": "winword", "powerpoint": "powerpnt",
+    "settings": "ms-settings:", "file explorer": "explorer",
+    "task manager": "taskmgr", "spotify": "spotify",
 }
 
 _FILLER = re.compile(
@@ -116,6 +119,38 @@ def match_instant(text: str, presets: dict | None = None) -> InstantMatch | None
             [_step(Command("wait", (secs,), f"wait {secs}"),
                    "wait (instant)")],
             f"Waited {secs:g} seconds.")
+
+    if low in ("new tab", "open new tab", "open a new tab"):
+        return InstantMatch(
+            [_step(Command("tab_new", (), "tab_new"), "new tab (instant)")],
+            "Opened a new tab.")
+    if low in ("close tab", "close this tab", "close the tab"):
+        return InstantMatch(
+            [_step(Command("tab_close", (), "tab_close"),
+                   "close tab (instant)")],
+            "Closed the tab.")
+    if low in ("back", "go back", "previous page"):
+        return InstantMatch(
+            [_step(Command("tab_back", (), "tab_back"), "go back (instant)")],
+            "Went back.")
+
+    m = re.match(r"(?:search for|search|google)\s+(.+)$", low)
+    if m and len(m.group(1)) >= 2:
+        from urllib.parse import quote_plus
+        query = m.group(1).strip()
+        url = "https://www.google.com/search?q=" + quote_plus(query)
+        return InstantMatch(
+            [_step(Command("goto", (url,), f'goto "{url}"'),
+                   f"search for {query} (instant)")],
+            f"Searched for {query}.")
+
+    m = re.match(r'(?:go to|open)\s+((?:[a-z0-9-]+\.)+[a-z]{2,}(?:/\S*)?)$', low)
+    if m:
+        url = "https://" + m.group(1)
+        return InstantMatch(
+            [_step(Command("goto", (url,), f'goto "{url}"'),
+                   f"go to {m.group(1)} (instant)")],
+            f"Went to {m.group(1)}.")
 
     m = re.match(r"(?:open|go to|launch)\s+(.+)$", low)
     if m:

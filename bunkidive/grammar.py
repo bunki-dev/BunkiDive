@@ -14,6 +14,20 @@ Grammar:
     wait seconds
     done "summary"
     ask "question"
+
+Semantic verbs (browser DOM / program UI-Automation modes; resolved to
+real elements by bunkidive.semantic, same safety gate):
+    click_text "Apply"            browser: click element by visible label
+    fill_label "Email" "value"    browser: fill a labelled field
+    goto "https://…"              browser: navigate (http/https only)
+    extract_text ["label"]        browser: read page/element text
+    tab_new | tab_close | tab_back
+    click_control "Save"          program: click a named control
+    set_text "Name" "value"       program: set a named field's text
+    menu "File > Save"            program: menu path
+    focus_window "Excel"          program: bring a window forward
+    close_app "Excel"             program: close (gate always confirms)
+    shortcut "ctrl+s"             allowlisted shortcuts only
 """
 from __future__ import annotations
 
@@ -42,6 +56,21 @@ _FORBIDDEN_TYPE = re.compile(
 )
 
 
+QUOTED_VERBS = frozenset({
+    "type", "done", "ask", "click_text", "fill_label", "goto",
+    "extract_text", "click_control", "set_text", "menu",
+    "focus_window", "close_app", "shortcut",
+})
+# Keyboard shortcuts the planner may ask for (program mode). No shell,
+# no run dialog, no lock/logoff combos — deliberately boring.
+ALLOWED_SHORTCUTS = frozenset({
+    "ctrl+s", "ctrl+c", "ctrl+v", "ctrl+x", "ctrl+z", "ctrl+y",
+    "ctrl+f", "ctrl+n", "ctrl+o", "ctrl+p", "ctrl+a", "ctrl+t",
+    "ctrl+w", "alt+tab", "alt+left", "alt+right", "ctrl+tab",
+    "ctrl+shift+tab", "f5", "esc", "enter",
+})
+
+
 class GrammarError(ValueError):
     """Raised when a planner line is outside the grammar."""
 
@@ -53,8 +82,8 @@ class Command:
     raw: str = ""
 
     def __str__(self) -> str:  # canonical rendering for logs/UI
-        if self.verb in ("type", "done", "ask"):
-            return f'{self.verb} "{self.args[0]}"'
+        if self.verb in QUOTED_VERBS:
+            return " ".join([self.verb, *(f'"{a}"' for a in self.args)])
         return " ".join([self.verb, *(str(a) for a in self.args)])
 
 
@@ -79,6 +108,34 @@ def _quoted(rest: str, verb: str) -> str:
     if len(parts) != 1:
         raise GrammarError(f"{verb} takes exactly one quoted string")
     return parts[0]
+
+
+def _quoted_args(rest: str, verb: str, counts: tuple) -> tuple:
+    rest = rest.strip()
+    if not rest:
+        if 0 in counts:
+            return ()
+        raise GrammarError(f"{verb} requires a double-quoted string")
+    try:
+        parts = shlex.split(rest)
+    except ValueError as exc:
+        raise GrammarError(f"unparseable quoted string: {exc}")
+    if len(parts) not in counts:
+        raise GrammarError(
+            f"{verb} takes {' or '.join(str(c) for c in counts)} "
+            f"quoted string(s)")
+    # shlex would also accept bare words; require actual quotes so the
+    # grammar stays unambiguous for streaming line parsing.
+    if rest.count('"') < 2 * len(parts):
+        raise GrammarError(f"{verb} requires double-quoted strings")
+    return tuple(parts)
+
+
+def _check_value_text(text: str, verb: str) -> None:
+    if len(text) > MAX_TYPE_LEN:
+        raise GrammarError(f"{verb} value too long")
+    if _FORBIDDEN_TYPE.search(text):
+        raise GrammarError(f"{verb} value matches forbidden pattern")
 
 
 def parse_line(line: str) -> Command:
@@ -141,6 +198,44 @@ def parse_line(line: str) -> Command:
             if _FORBIDDEN_TYPE.search(text):
                 raise GrammarError("type text matches forbidden pattern")
         return Command(verb, (text,), raw)
+
+    if verb in ("tab_new", "tab_close", "tab_back"):
+        if rest:
+            raise GrammarError(f"{verb} takes no arguments")
+        return Command(verb, (), raw)
+
+    if verb in ("click_text", "click_control", "focus_window",
+                "close_app", "menu"):
+        (label,) = _quoted_args(rest, verb, (1,))
+        if not label.strip():
+            raise GrammarError(f"{verb} label is empty")
+        return Command(verb, (label,), raw)
+
+    if verb in ("fill_label", "set_text"):
+        label, value = _quoted_args(rest, verb, (2,))
+        if not label.strip():
+            raise GrammarError(f"{verb} label is empty")
+        _check_value_text(value, verb)
+        return Command(verb, (label, value), raw)
+
+    if verb == "goto":
+        (url,) = _quoted_args(rest, verb, (1,))
+        low = url.strip().lower()
+        if not (low.startswith(("http://", "https://"))
+                or low == "about:blank"):
+            raise GrammarError("goto only allows http(s) URLs")
+        return Command(verb, (url.strip(),), raw)
+
+    if verb == "extract_text":
+        args = _quoted_args(rest, verb, (0, 1))
+        return Command(verb, args, raw)
+
+    if verb == "shortcut":
+        (keys,) = _quoted_args(rest, verb, (1,))
+        keys = keys.strip().lower().replace(" ", "")
+        if keys not in ALLOWED_SHORTCUTS:
+            raise GrammarError(f"shortcut not allowed: {keys!r}")
+        return Command(verb, (keys,), raw)
 
     raise GrammarError(f"unknown verb: {verb!r}")
 

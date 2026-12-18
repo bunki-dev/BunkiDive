@@ -36,8 +36,9 @@ from .providers import get_provider, redact, resolve_api_key
 # model. Grammar + rules only, no prose.
 SYSTEM_PROMPT = """You are bunkidive, a careful desktop agent. Screenshot + task in, commands only out, one per line:
 click x y (0-1000) | type "text" | press key (enter tab esc space backspace delete up down left right home end pageup pagedown) | scroll dy (+down) | drag x1 y1 x2 y2 | wait s | done "summary" | ask "question"
+Semantic (prefer when elements are listed): click_text "label" | fill_label "label" "value" | goto "https://…" | extract_text | tab_new | tab_close | tab_back | click_control "label" | set_text "label" "value" | menu "File > Save" | focus_window "app" | close_app "app" | shortcut "ctrl+s"
 Before each command: # intent: <exact button/field this acts on>
-Rules: 1-3 commands per reply, then a new screenshot. Centre of target. Never type passwords, payment details or shell commands — use ask. Unsure how to proceed? ask. Never guess-click."""
+Rules: 1-3 commands per reply, then a new screenshot. Prefer semantic labels from the element list; coordinates are the fallback. Centre of target. Never type passwords, payment details or shell commands — use ask. Unsure how to proceed? ask. Never guess-click."""
 
 _INTENT_RE = re.compile(r"^#\s*intent:\s*(.+)$", re.IGNORECASE)
 
@@ -82,10 +83,14 @@ class StreamParser:
     complete. Handles lines split across chunks, intent comments and
     code fences. flush() parses any final unterminated line."""
 
-    def __init__(self):
+    def __init__(self, frame_w: int = 0, frame_h: int = 0,
+                 coord_fmt: str = "norm1000"):
         self._buf = ""
         self._pending_intent = ""
         self.raw = ""
+        self.frame_w = frame_w
+        self.frame_h = frame_h
+        self.coord_fmt = coord_fmt
 
     def feed(self, chunk: str) -> list[StreamEvent]:
         self.raw += chunk
@@ -111,6 +116,16 @@ class StreamParser:
             return []
         if stripped.startswith("#"):
             return []
+        # Grounding normalisation: models speak different coordinate
+        # dialects (0-1000, 0-1, pixels, [x, y], JSON). Canonicalise
+        # click/drag lines before the strict grammar sees them;
+        # out-of-range points are rejected so the planner replans.
+        try:
+            from .grounding import GroundingError, normalise_line
+            stripped = normalise_line(stripped, self.frame_w,
+                                      self.frame_h, self.coord_fmt)
+        except Exception:  # noqa: BLE001 - any dialect failure = reject
+            return [StreamEvent("rejected", rejected=stripped)]
         commands, bad = parse_plan(stripped)
         events = [StreamEvent("rejected", rejected=b) for b in bad]
         for cmd in commands:
@@ -131,9 +146,12 @@ def parse_reply(text: str) -> PlanResult:
 
 
 def build_user_text(task: str, history: list[str], history_n: int = 5,
-                    frame_unchanged: bool = False) -> str:
-    """Compact user turn: task + last-N short history lines only."""
-    user = f"Task: {task}\n"
+                    frame_unchanged: bool = False, context: str = "",
+                    mode: str = "screen") -> str:
+    """Compact user turn: task + mode/elements + last-N history."""
+    user = f"Task: {task}\nMode: {mode}\n"
+    if context:
+        user += context.rstrip() + "\n"
     recent = [h[:110] for h in history[-history_n:]] if history else []
     if recent:
         user += "Done: " + " | ".join(recent) + "\n"
@@ -148,6 +166,8 @@ class BasePlanner:
     provider_id = "local"
     provider_label = "Local (Ollama)"
     model = ""
+    coord_fmt = "norm1000"
+    profile = None
 
     def __init__(self):
         self.stats = StreamStats()
@@ -164,7 +184,8 @@ class BasePlanner:
 
     def plan_stream(self, task: str, frame: Frame | None,
                     history: list[str],
-                    frame_unchanged: bool = False) -> Iterator[StreamEvent]:
+                    frame_unchanged: bool = False, context: str = "",
+                    mode: str = "screen") -> Iterator[StreamEvent]:
         raise NotImplementedError
 
     def health(self) -> tuple[bool, str]:
@@ -194,8 +215,8 @@ class OllamaPlanner(BasePlanner):
         self.max_output_tokens = max_output_tokens
         self.history_n = history_n
 
-    def _payload(self, task, frame, history, frame_unchanged):
-        user = build_user_text(task, history, self.history_n, frame_unchanged)
+    def _payload(self, task, frame, history, frame_unchanged, context='', mode='screen'):
+        user = build_user_text(task, history, self.history_n, frame_unchanged, context, mode)
         message: dict = {"role": "user", "content": user}
         images = []
         if frame is not None:
@@ -215,8 +236,8 @@ class OllamaPlanner(BasePlanner):
         }, user
 
     def plan_stream(self, task, frame, history,
-                    frame_unchanged=False) -> Iterator[StreamEvent]:
-        payload, user = self._payload(task, frame, history, frame_unchanged)
+                    frame_unchanged=False, context="", mode="screen") -> Iterator[StreamEvent]:
+        payload, user = self._payload(task, frame, history, frame_unchanged, context, mode)
         self.stats = StreamStats(
             prompt_tokens_approx=approx_tokens(SYSTEM_PROMPT + user),
             frame_bytes=len(frame.image_bytes) if frame else 0)
@@ -224,7 +245,8 @@ class OllamaPlanner(BasePlanner):
             f"{self.url}/api/chat",
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"}, method="POST")
-        parser = StreamParser()
+        parser = StreamParser(frame.width if frame else 0,
+                              frame.height if frame else 0, self.coord_fmt)
         t0 = time.perf_counter()
         try:
             resp = urllib.request.urlopen(req, timeout=self.timeout_s)
@@ -317,9 +339,9 @@ class ApiPlanner(BasePlanner):
 
     # -- request shaping (pure; unit-tested with mocked HTTP) ----------
     def build_request(self, task, frame, history,
-                      frame_unchanged=False) -> tuple[str, dict, dict]:
+                      frame_unchanged=False, context='', mode='screen') -> tuple[str, dict, dict]:
         """(url, headers, payload) for the streaming call."""
-        user = build_user_text(task, history, self.history_n, frame_unchanged)
+        user = build_user_text(task, history, self.history_n, frame_unchanged, context, mode)
         if self.provider.kind == "anthropic":
             content: list = []
             if frame is not None:
@@ -370,7 +392,7 @@ class ApiPlanner(BasePlanner):
         return ""
 
     def plan_stream(self, task, frame, history,
-                    frame_unchanged=False) -> Iterator[StreamEvent]:
+                    frame_unchanged=False, context="", mode="screen") -> Iterator[StreamEvent]:
         if not self.base_url:
             raise RuntimeError(
                 "Custom provider needs a base URL (api_base_url in config "
@@ -382,15 +404,16 @@ class ApiPlanner(BasePlanner):
         if not self.model:
             raise RuntimeError(f"No model set for {self.provider_label}.")
         url, headers, payload = self.build_request(
-            task, frame, history, frame_unchanged)
-        user = build_user_text(task, history, self.history_n, frame_unchanged)
+            task, frame, history, frame_unchanged, context, mode)
+        user = build_user_text(task, history, self.history_n, frame_unchanged, context, mode)
         self.stats = StreamStats(
             prompt_tokens_approx=approx_tokens(SYSTEM_PROMPT + user),
             frame_bytes=len(frame.image_bytes) if frame else 0)
         req = urllib.request.Request(
             url, data=json.dumps(payload).encode("utf-8"),
             headers=headers, method="POST")
-        parser = StreamParser()
+        parser = StreamParser(frame.width if frame else 0,
+                              frame.height if frame else 0, self.coord_fmt)
         t0 = time.perf_counter()
         try:
             resp = urllib.request.urlopen(req, timeout=self.timeout_s)
@@ -447,21 +470,130 @@ class ApiPlanner(BasePlanner):
                       f"{self.model} (key saved on this PC)")
 
 
-def make_planner(cfg) -> BasePlanner:
-    """Planner for the configured provider."""
-    from .config import effective_model
-    provider = get_provider(cfg.provider)
+def _make_one(cfg, provider_id: str, model: str) -> BasePlanner:
+    from .models import profile_for
+    provider = get_provider(provider_id)
+    profile = profile_for(provider.id, model or provider.default_model)
     if provider.kind == "ollama":
-        return OllamaPlanner(
-            cfg.ollama_url, effective_model(cfg), cfg.planner_timeout_s,
-            cfg.temperature, keep_alive=cfg.keep_alive,
-            max_output_tokens=cfg.max_output_tokens,
+        planner: BasePlanner = OllamaPlanner(
+            cfg.ollama_url, model or cfg.model or provider.default_model,
+            cfg.planner_timeout_s, cfg.temperature,
+            keep_alive=cfg.keep_alive,
+            max_output_tokens=min(cfg.max_output_tokens, profile.max_tokens)
+            if profile.max_tokens else cfg.max_output_tokens,
             history_n=cfg.history_n)
-    return ApiPlanner(
-        provider.id, model=effective_model(cfg),
-        base_url=cfg.api_base_url, timeout_s=cfg.planner_timeout_s,
-        temperature=cfg.temperature,
-        max_output_tokens=cfg.max_output_tokens, history_n=cfg.history_n)
+    else:
+        planner = ApiPlanner(
+            provider.id, model=model or cfg.provider_model
+            or provider.default_model,
+            base_url=cfg.api_base_url, timeout_s=cfg.planner_timeout_s,
+            temperature=cfg.temperature,
+            max_output_tokens=min(cfg.max_output_tokens, profile.max_tokens)
+            if profile.max_tokens else cfg.max_output_tokens,
+            history_n=cfg.history_n)
+    planner.profile = profile
+    planner.coord_fmt = profile.coord_format
+    planner.provider_label = f"{provider.label} · {planner.model}"
+    return planner
+
+
+def make_planner(cfg) -> BasePlanner:
+    """Planner for the configured provider, wrapped in the configured
+    fallback chain (cfg.fallback_chain) when one is set."""
+    from .config import effective_model
+    from .models import parse_fallback_chain
+    primary = _make_one(cfg, cfg.provider, effective_model(cfg))
+    chain = parse_fallback_chain(getattr(cfg, "fallback_chain", "") or "")
+    # Drop chain entries identical to the primary.
+    chain = [(pid, m) for pid, m in chain
+             if not (pid == primary.provider_id and
+                     (not m or m == primary.model))]
+    if not chain:
+        return primary
+    planners = [primary] + [_make_one(cfg, pid, m) for pid, m in chain]
+    return FallbackPlanner(planners)
+
+
+class FallbackPlanner(BasePlanner):
+    """Try planners in order; switch when one stalls, errors, or
+    speaks outside the grammar twice with no usable step.
+
+    Switching only happens before any step from the failing reply has
+    been dispatched — never replay a half-executed plan on another
+    model. on_switch(from_label, to_label, reason) lets the agent
+    narrate the change in the conversation.
+    """
+
+    def __init__(self, planners: list[BasePlanner]):
+        super().__init__()
+        if not planners:
+            raise ValueError("FallbackPlanner needs at least one planner")
+        self.planners = planners
+        self.index = 0
+        self.on_switch = None          # callable(from, to, reason)
+        self.switches: list[tuple[str, str, str]] = []
+
+    @property
+    def current(self) -> BasePlanner:
+        return self.planners[self.index]
+
+    @property
+    def provider_id(self):  # type: ignore[override]
+        return self.current.provider_id
+
+    @property
+    def provider_label(self):  # type: ignore[override]
+        return self.current.provider_label
+
+    @property
+    def model(self):  # type: ignore[override]
+        return self.current.model
+
+    @property
+    def coord_fmt(self):  # type: ignore[override]
+        return self.current.coord_fmt
+
+    def health(self) -> tuple[bool, str]:
+        return self.current.health()
+
+    def warm_up(self) -> None:
+        self.current.warm_up()
+
+    def _switch(self, reason: str) -> bool:
+        if self.index + 1 >= len(self.planners):
+            return False
+        old = self.current.provider_label
+        self.index += 1
+        new = self.current.provider_label
+        self.switches.append((old, new, reason))
+        if self.on_switch:
+            self.on_switch(old, new, reason)
+        return True
+
+    def plan_stream(self, task, frame, history, frame_unchanged=False,
+                    context="", mode="screen") -> Iterator[StreamEvent]:
+        while True:
+            planner = self.current
+            steps = rejected = 0
+            try:
+                for event in planner.plan_stream(
+                        task, frame, history,
+                        frame_unchanged=frame_unchanged, context=context,
+                        mode=mode):
+                    if event.kind == "step":
+                        steps += 1
+                    elif event.kind == "rejected":
+                        rejected += 1
+                    yield event
+            except RuntimeError as exc:
+                if steps == 0 and self._switch(f"stalled/errored: {exc}"):
+                    continue
+                raise
+            self.stats = planner.stats
+            if steps == 0 and rejected >= 2 and self._switch(
+                    "replied outside the command grammar twice"):
+                continue
+            return
 
 
 class FakePlanner(BasePlanner):
@@ -489,14 +621,17 @@ class FakePlanner(BasePlanner):
         return parse_reply(self._replies.pop(0))
 
     def plan_stream(self, task, frame, history,
-                    frame_unchanged=False) -> Iterator[StreamEvent]:
+                    frame_unchanged=False, context="", mode="screen") -> Iterator[StreamEvent]:
+        self.last_context = context
+        self.last_mode = mode
         result = self.plan(task, frame, history)
         text = result.raw_reply
         if not text:
             text = "\n".join(
                 (f"# intent: {s.intent}\n" if s.intent else "")
                 + str(s.command) for s in result.steps)
-        parser = StreamParser()
+        parser = StreamParser(frame.width if frame else 0,
+                              frame.height if frame else 0, self.coord_fmt)
         t0 = time.perf_counter()
         self.stats = StreamStats(
             prompt_tokens_approx=approx_tokens(SYSTEM_PROMPT + task),

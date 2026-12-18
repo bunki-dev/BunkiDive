@@ -51,6 +51,10 @@ def display_command(cmd: Command, verdict: str = "") -> str:
     """
     if cmd.verb == "type" and verdict == "blocked":
         return f"type <redacted, {len(cmd.args[0])} chars>"
+    if cmd.verb in ("fill_label", "set_text"):
+        if verdict == "blocked":
+            return (f'{cmd.verb} "{cmd.args[0]}" '
+                    f"<redacted, {len(cmd.args[1])} chars>")
     shown = str(cmd)
     return shown if len(shown) <= 140 else shown[:137] + "…"
 
@@ -71,7 +75,8 @@ class Agent:
                  confirm: ConfirmFn | None = None,
                  status: StatusFn | None = None,
                  on_command: CommandFn | None = None,
-                 on_frame: FrameFn | None = None):
+                 on_frame: FrameFn | None = None,
+                 browser=None, program=None):
         self.cfg = config
         self.planner = planner
         self.capture = capture          # object with .grab() -> Frame
@@ -85,9 +90,30 @@ class Agent:
         self._gate = ChangeGate(config.change_threshold)
         self._event_seq = 0
         self.last_latency: dict = {}
+        self.browser = browser
+        self.program = program
+        self.mode = "screen"           # resolved per run()
+        self._semantic_sig = ""
+        # Narrate model fallback switches in the conversation.
+        if hasattr(planner, "on_switch"):
+            planner.on_switch = self._on_model_switch
 
     def stop(self) -> None:
         self.stop_event.set()
+
+    def _on_model_switch(self, old: str, new: str, reason: str) -> None:
+        self.on_command({
+            "id": self._next_id(), "ts": time.time(), "role": "agent",
+            "narration": (f"That model stalled — switching from {old} "
+                          f"to {new} and carrying on."),
+            "command": "", "intent": "model fallback",
+            "verdict": "ask", "reason": reason, "outcome": "switched model",
+            "state": "asked", "dry_run": self.cfg.dry_run,
+            "guide": bool(getattr(self.cfg, "guide_mode", False)),
+            "target": None, "instant": False,
+            "provider": new, "model": getattr(self.planner, "model", ""),
+            "mode": self.mode, "timing": {},
+        })
 
     def _next_id(self) -> int:
         self._event_seq += 1
@@ -103,6 +129,13 @@ class Agent:
         target = None
         if cmd and cmd.verb in ("click", "drag"):
             target = {"x": cmd.args[0], "y": cmd.args[1]}
+        elif cmd and cmd.verb in ("click_text", "click_control",
+                                  "fill_label", "set_text"):
+            el = getattr(self.executor, "last_element", None)
+            if el is not None:
+                cx, cy = el.centre
+                target = {"x": cx, "y": cy, "label": el.label,
+                          "rect": list(el.rect)}
         self.on_command({
             "id": event_id,
             "ts": time.time(),
@@ -121,6 +154,8 @@ class Agent:
             "target": target,
             "instant": instant,
             "provider": getattr(self.planner, "provider_label", "Local"),
+            "model": getattr(self.planner, "model", ""),
+            "mode": self.mode,
             "timing": timing or {},
         })
 
@@ -148,7 +183,11 @@ class Agent:
 
         decision = classify(cmd, GateContext(
             intent=planned.intent,
-            target_label=planned.intent,
+            target_label=(str(cmd.args[0])
+                          if cmd.verb in ("click_text", "click_control",
+                                          "fill_label", "set_text",
+                                          "menu", "close_app")
+                          else planned.intent),
             previous=previous,
             allowlist_apps=self.cfg.allowlist_apps,
         ))
@@ -181,7 +220,26 @@ class Agent:
 
         self.status(f"{'[dry-run] ' if self.cfg.dry_run else ''}{cmd}")
         t_exec = time.perf_counter()
-        outcome = self.executor.execute(cmd, frame)
+        try:
+            outcome = self.executor.execute(cmd, frame)
+        except Exception as exc:  # noqa: BLE001 - semantic resolution
+            from .executor import AmbiguousTarget, TargetNotFound
+            if isinstance(exc, (AmbiguousTarget, TargetNotFound)):
+                self._log(task, planned, "ask", str(exc), frame, "asked")
+                self._emit(event_id, planned, "ask", str(exc), str(exc),
+                           "asked", timing=timing, instant=instant)
+                result.status, result.summary = "ask", str(exc)
+                return "ask"
+            if isinstance(exc, ValueError) and "password" in str(exc):
+                result.steps_blocked += 1
+                self._log(task, planned, "blocked", str(exc), frame,
+                          "not executed")
+                self._emit(event_id, planned, "blocked", str(exc),
+                           "not executed", "blocked", timing=timing,
+                           instant=instant)
+                result.history.append(f"BLOCKED {cmd} ({exc})")
+                return "blocked"
+            raise
         timing = {**timing,
                   "execute_ms": round((time.perf_counter() - t_exec) * 1000)}
         timing["total_ms"] = round(
@@ -240,6 +298,27 @@ class Agent:
         if instant is not None:
             return self._run_instant(task, instant)
 
+        # Mode: auto-detect per task; semantic backends only when
+        # actually available, vision is always the fallback.
+        from .semantic import compact_context, detect_mode
+        browser_ok = program_ok = False
+        if self.browser is not None:
+            try:
+                browser_ok = bool(self.browser.health()[0])
+            except Exception:  # noqa: BLE001
+                browser_ok = False
+        if self.program is not None and getattr(
+                self.cfg, "program_enabled", True):
+            try:
+                program_ok = bool(self.program.health()[0])
+            except Exception:  # noqa: BLE001
+                program_ok = False
+        self.mode = detect_mode(
+            task, browser_available=browser_ok,
+            program_available=program_ok,
+            override=getattr(self.cfg, "mode", "auto") or "auto")
+        self._semantic_sig = ""
+
         result = RunResult(status="max_steps")
         previous: Command | None = None
         frame: Frame | None = None
@@ -280,6 +359,31 @@ class Agent:
                     frame_unchanged = True
                     result.history.append("(screen unchanged)")
 
+            # Semantic context (DOM/UIA elements) for this step.
+            context = ""
+            semantic_unchanged = False
+            backend = (self.browser if self.mode == "browser"
+                       else self.program if self.mode == "program"
+                       else None)
+            if backend is not None:
+                try:
+                    elements = backend.snapshot()
+                    context = compact_context(
+                        elements, self.mode,
+                        cap=getattr(self.cfg, "semantic_cap", 40))
+                    sig = "|".join(
+                        f"{e.role}:{e.label}:{e.rect}" for e in elements)
+                    semantic_unchanged = bool(
+                        sig and sig == self._semantic_sig)
+                    self._semantic_sig = sig
+                except Exception:  # noqa: BLE001 - vision fallback
+                    context = ""
+                    self.mode = "screen"
+            if semantic_unchanged and frame is not None:
+                # DOM/UIA unchanged: skip screenshot encode/upload.
+                send_frame = None
+                frame_unchanged = True
+
             self.status(f"Step {step_no + 1}: planning…")
             first_token_ms: float | None = None
             got_step = False
@@ -287,7 +391,8 @@ class Agent:
             try:
                 stream = self.planner.plan_stream(
                     task, send_frame, result.history,
-                    frame_unchanged=frame_unchanged)
+                    frame_unchanged=frame_unchanged, context=context,
+                    mode=self.mode)
                 for event in stream:
                     if self.stop_event.is_set():
                         result.status = "stopped"
@@ -356,8 +461,13 @@ class Agent:
              frame: Frame | None, outcome: str) -> None:
         cmd = planned.command
         # Never write typed text to the audit log — length only.
-        shown = (f'type <{len(cmd.args[0])} chars>'
-                 if cmd.verb == "type" else str(cmd))
+        if cmd.verb == "type":
+            shown = f'type <{len(cmd.args[0])} chars>'
+        elif cmd.verb in ("fill_label", "set_text"):
+            shown = (f'{cmd.verb} "{cmd.args[0]}" '
+                     f'<{len(cmd.args[1])} chars>')
+        else:
+            shown = str(cmd)
         self.audit.record(
             task=task, command=shown, intent=planned.intent,
             verdict=verdict, reason=reason,
